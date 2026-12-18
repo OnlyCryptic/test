@@ -3,12 +3,14 @@
     - Runs on its own (no hub, no Tab/UI, no translation system)
     - Press "," or tap the floating "Emotes" button to open / close
     - Phone friendly: compact window, small button, small notifications
-    - Sidebar: All / Favorites / Popular / Recent / Settings
+    - Sidebar: All / Favorites / Popular / Recent / Animations / Settings
     - Favorites, recents and settings are saved to local JSON files
     - Popular  = emotes saved by MORE than 4 people (Firebase); equal counts are shuffled
     - All      = your favorites, then 40 random emotes other people saved, then the rest
     - Cards are only built when they scroll into view (no lag on weak phones)
     - Emote settings: speed, loop forever, keep playing while moving
+    - Animations: walk / idle / run / jump / fall / climb / swim packs, mix single slots,
+      import more packs from the Roblox store (search or paste a bundle id / link)
 ]]
 
 local env = (getgenv and getgenv()) or _G
@@ -51,20 +53,20 @@ local MOB = UIS.TouchEnabled and not UIS.KeyboardEnabled
 
 -- Window geometry (design size, the window can be resized by the user)
 local WIN_W, WIN_H = 780, 510
-local MIN_W, MIN_H = 620, 430
+local MIN_W, MIN_H = 620, 470
 local SB_W         = 188   -- sidebar width
 if MOB then
     WIN_W, WIN_H = 560, 350
-    MIN_W, MIN_H = 480, 330
+    MIN_W, MIN_H = 480, 350
     SB_W         = 146
 end
 local TOP_H    = MOB and 48 or 64    -- top bar height
 local HDR_H    = MOB and 40 or 46    -- section header height
 local FOOT_H   = MOB and 26 or 32    -- footer height
 local GRID_Y   = TOP_H + HDR_H + 4
-local NAV_H    = MOB and 30 or 38
-local NAV_STEP = MOB and 32 or 42
-local NAV_Y0   = MOB and 68 or 98
+local NAV_H    = MOB and 28 or 38
+local NAV_STEP = MOB and 30 or 42
+local NAV_Y0   = MOB and 66 or 98
 
 -- Lag protection: only a few cards exist at the same time
 local PAGE       = MOB and 24 or 40     -- cards built per "page"
@@ -113,6 +115,7 @@ local TABS = {
     fav      = { title = "Favorites" },
     pop      = { title = "Most Popular" },
     recent   = { title = "Recently Played" },
+    anim     = { title = "Animations" },
     settings = { title = "Settings" },
 }
 
@@ -129,6 +132,7 @@ local Settings = {
     speed         = 1,              -- emote speed
     loop          = false,          -- repeat emotes forever
     keepOnMove    = false,          -- emote keeps playing while you move
+    animAuto      = true,           -- remember the picked animation pack and re-apply it
     ver           = 0,
 }
 
@@ -407,6 +411,7 @@ local fillToken, filling = 0, false
 -- All interface references live in one table (keeps the script light)
 local UI = { Nav = {} }
 local Skeleton = { on = false, frames = {} }
+local Anm = {}                       -- animation packs (defined further down)
 
 local defaultStatus = "Loading emotes..."
 local tempStatus, hoverText
@@ -690,10 +695,11 @@ ApplyFilter = function()
     local q   = UI.Search.Text:lower()
     local tab = currentTab
     local isSettings = tab == "settings"
+    local isAnim = tab == "anim"
 
     -- 1) which cards pass the filter, in display order
     local list = {}
-    if not isSettings then
+    if not (isSettings or isAnim) then
         for _, card in pairs(Cards) do
             if CardPasses(card, q, tab) then
                 card.key = OrderFor(card)
@@ -721,19 +727,21 @@ ApplyFilter = function()
     local shown = #Shown
 
     UI.Title.Text = TABS[tab].title
-    if q ~= "" then
+    if isAnim then
+        UI.Result.Text = Anm.Summary()
+    elseif q ~= "" then
         UI.Result.Text = string.format("%s %s for \"%s\"", Fmt(shown), shown == 1 and "result" or "results", UI.Search.Text)
     else
         UI.Result.Text = string.format("%s %s", Fmt(shown), shown == 1 and "emote" or "emotes")
     end
-    UI.RandomBtn.Visible = (not isSettings) and shown > 0
+    UI.RandomBtn.Visible = (not (isSettings or isAnim)) and shown > 0
 
     -- skeleton while the very first emotes are loading
     local wantSkeleton = loading and cardCount == 0 and tab == "all" and q == ""
     SetSkeleton(wantSkeleton)
 
     -- empty state
-    if isSettings or shown > 0 or wantSkeleton then
+    if isSettings or isAnim or shown > 0 or wantSkeleton then
         UI.Empty.Visible = false
     else
         local title, sub, glyph
@@ -752,6 +760,7 @@ ApplyFilter = function()
         UI.EmptyBtn.Visible = (tab == "fav" and q == "")
         UI.Empty.Visible = true
     end
+    if isAnim and Anm.Filter then Anm.Filter() end
     UpdateLoadIndicator()
 end
 
@@ -766,8 +775,10 @@ local function ScheduleFilter()
 end
 
 SetTab = function(name)
+    local prev = currentTab
     currentTab = name
     local isSettings = name == "settings"
+    local isAnim = name == "anim"
     for key, nav in pairs(UI.Nav) do
         local active = key == name
         Tween(nav.btn,   0.15, { BackgroundTransparency = active and 0.82 or 1 })
@@ -780,8 +791,12 @@ SetTab = function(name)
     UI.SearchWrap.Visible    = not isSettings
     UI.SettingsTitle.Visible = isSettings
     UI.HeaderRow.Visible     = not isSettings
-    UI.Scroll.Visible        = not isSettings
+    UI.Scroll.Visible        = not (isSettings or isAnim)
     UI.SettingsPage.Visible  = isSettings
+    if UI.AnimPage then UI.AnimPage.Visible = isAnim end
+    if UI.AnimReset then UI.AnimReset.Visible = isAnim end
+    UI.Search.PlaceholderText = isAnim and "Search packs or the Roblox store..." or "Search emotes..."
+    if (prev == "anim") ~= isAnim and UI.Search.Text ~= "" then UI.Search.Text = "" end
     ApplyFilter()
     UI.Scroll.CanvasPosition = Vector2.new(0, 0)
 end
@@ -1587,6 +1602,1244 @@ local function MakeResizable(grip)
 end
 
 ----------------------------------------------------------------
+-- Animation packs (idle / walk / run / jump / fall / climb / swim)
+-- Pick a whole pack, or mix single slots from different packs.
+-- It works by patching the character's default Animate script, so it
+-- survives respawns. More packs can be imported from the Roblox store.
+-- Everything lives inside Anm.Install (keeps the main script's local count low).
+----------------------------------------------------------------
+function Anm.Install()
+    local AssetSvc, AvatarSvc
+    do
+        local ok1, s1 = pcall(game.GetService, game, "AssetService")
+        local ok2, s2 = pcall(game.GetService, game, "AvatarEditorService")
+        if ok1 then AssetSvc = s1 end
+        if ok2 then AvatarSvc = s2 end
+    end
+
+    local FAV_FILE_A = "CrypticAnimFavs.json"
+    local SEL_FILE   = "CrypticAnimSel.json"
+    local UGC_FILE   = "CrypticAnimUGC.json"
+
+    local function ReadSaved(name)
+        local ok, data = pcall(function()
+            if not (isfile and readfile) then return nil end
+            if not isfile(name) then return nil end
+            return HttpService:JSONDecode(readfile(name))
+        end)
+        if ok and type(data) == "table" then return data end
+        return nil
+    end
+
+    local function WriteSaved(name, tbl)
+        pcall(function()
+            if writefile then writefile(name, HttpService:JSONEncode(tbl)) end
+        end)
+    end
+
+    local function HasId(v) return v ~= nil and tostring(v) ~= "" end
+    local function Rbx(id) return "rbxassetid://" .. tostring(id) end
+
+    ------------------------------------------------------------
+    -- Built-in packs
+    ------------------------------------------------------------
+    local AnimationPacks = {
+        ["Johnny Joestar"] = { idle="111804982203718", idle2="", walk="108588545939125", run="117288030638499", jump="94108659983592", fall="115827817979909", climb="102442425639118", swim="81487056935096" },
+        ["Haunted Ghost"] = { idle="82203415425147", idle2="91184236088993", walk="106787143581798", run="112447459818770", jump="132635539474279", fall="135334466531071", climb="81842276771060", swim="132908357977165" },
+        ["Glitch Animation"] = { idle="127586590696082", idle2="98191424195415", walk="112678016601672", run="134111328603168", jump="113225611173823", fall="85086835473694", climb="128188622579540", swim="83710358528092" },
+        ["Cute Chibi"] = { idle="77185965334914", idle2="125982522597264", walk="118129876065969", run="85953467586672", jump="112320337087858", fall="129312388374369", climb="137176080679465", swim="85850660455595" },
+        ["Bubbly Kisses"] = { idle="77960754596827", idle2="78330733185115", walk="71210875368261", run="130424690594622", jump="99417507947836", fall="116635301485845", climb="117191213033706", swim="127176759735376" },
+        ["Halloween Cute"] = { idle="83650948416539", idle2="105536531600641", walk="78801006945097", run="88563061996274", jump="70369637665656", fall="134029470855139", climb="137176080679465", swim="85850660455595" },
+        ["Sleepy"] = { idle="92185419115464", idle2="119396244288143", walk="106325170240807", run="73265105734014", jump="134629050273307", fall="77925661084888", climb="125939938559132", swim="119317477601915" },
+        ["Tsundere"] = { idle="125412247640432", idle2="73863111554008", walk="138264960882007", run="81491380235469", jump="76863699885193", fall="78408655256405", climb="123549161014254", swim="102383503166361" },
+        ["Shy Animation"] = { idle="137965243180545", idle2="123228362539691", walk="98649241451135", run="102622950301998", jump="113194852973765", fall="120571026312627", climb="139961370176564", swim="117414127173588" },
+        ["Rose Pink"] = { idle="107317524502737", idle2="129974832023989", walk="91325446455141", run="122520675153019", jump="120942649534025", fall="122785039651788", climb="109337156000722", swim="95445853254509" },
+        ["Depressed"] = { idle="129329139761272", idle2="135445158298124", walk="121954323060320", run="120206731380304", jump="93383230645785", fall="136488355284437", climb="107510812678564", swim="79280118183097" },
+        ["Cute tired"] = { idle="85735421117197", idle2="136463789054516", walk="140409718187215", run="118375157537412", jump="132381016103721", fall="77496925287217", climb="86318575131600", swim="95599821412670" },
+        ["It-Girl Diva Model"] = { idle="89872203500022", idle2="83869316333569", walk="91054708744952", run="114447808764065", jump="86330679605927", fall="92399971432102", climb="113617586317721", swim="70511613987741" },
+        ["Bossy Confidence"] = { idle="104104696606415", idle2="", walk="132100695297165", run="134350472956704", jump="128782905378373", fall="123529902237810", climb="126383408493776", swim="106190456017627" },
+        ["Cute Bouncy"] = { idle="88464649697812", idle2="120712697072374", walk="98713727778027", run="133955346539948", jump="124147147418885", fall="128620818122982", climb="95542189442725", swim="98638030176770" },
+        ["She Girl"] = { idle="108228436298071", idle2="132271604432938", walk="138562662004109", run="113776178943139", jump="112302340259127", fall="73238383793124", climb="115795091314417", swim="129423585546302" },
+        ["Wandering Ghost"] = { idle="87735242184133", idle2="", walk="95930800749343", run="119962214652979", jump="95187227711105", fall="86888411456105", climb="95666530737519", swim="125786604522815" },
+        ["Bunny Animation"] = { idle="101474202236651", idle2="84042970435347", walk="125059075918548", run="96940070008658", jump="122941116766244", fall="81796315808592", climb="90295397072485", swim="129258277312878" },
+        ["Cute Airplane"] = { idle="111110497965956", idle2="", walk="82780390303789", run="82101818500272", jump="112472725225540", fall="127814455403031", climb="101084658852331", swim="130246203535879" },
+        ["Cute Wave"] = { idle="138772183299685", idle2="132471610123742", walk="104224852261651", run="132041825611003", jump="75191400131435", fall="95038162135687", climb="107405177948245", swim="86720293845304" },
+        ["Doll 3.0"] = { idle="83032187271383", idle2="115529157356739", walk="78434960966537", run="129768396663808", jump="75369057994828", fall="81027444073311", climb="112371892133970", swim="112410424297158" },
+        ["Cute Kawaii"] = { idle="72311682331639", idle2="117622707854191", walk="118582510545072", run="107212872423561", jump="112952548321695", fall="83307333809322", climb="126383408493776", swim="106190456017627" },
+        ["Formidulosus Hood"] = { idle="90726119396001", idle2="", walk="116630293681680", run="80923589601582", jump="137150113208247", fall="91274650187256", climb="97776305047798", swim="120863472730720" },
+        ["Zombie UGS"] = { idle="128132851784308", idle2="94392532437836", walk="81931167118728", run="126853923835932", jump="135714499879455", fall="138550244171866", climb="88141282105123", swim="128306388995312" },
+        ["Scaredy-Cat"] = { idle="99824089056480", idle2="", walk="83988534250230", run="120762496408595", jump="104796089311805", fall="108281287457355", climb="90576387306800", swim="133986854632918" },
+        ["Jitter Bug"] = { idle="126196417995244", idle2="", walk="130386190060750", run="134556940447986", jump="84897869753792", fall="82120293541058", climb="123198145682305", swim="119897963463843" },
+        ["Jolly Animation"] = { idle="89394075596712", idle2="136145727878709", walk="83277136078444", run="124419804298310", jump="122115816220842", fall="85263802503331", climb="107190574095036", swim="88312156888529" },
+        ["Viltrumite"] = { idle="99904423750888", idle2="131365143981468", walk="132624199623293", run="137392594073546", jump="115670697049931", fall="120193221019191", climb="116738664195186", swim="89726849381725" },
+        ["Fairy Animation"] = { idle="75834284752066", idle2="127259309147287", walk="124904012384214", run="112945784236967", jump="102910604148733", fall="132110427285254", climb="109525320083419", swim="116079876414228" },
+        ["Emo Depressed"] = { idle="137064445053703", idle2="86211628785774", walk="137952296348142", run="97472335353897", jump="138701843262347", fall="131962714400941", climb="80427264785467", swim="75491598742214" },
+        ["Cartoon motion"] = { idle="82566456174732", idle2="115983762424668", walk="76795724869621", run="101864947880478", jump="106779634365685", fall="129789788869091", climb="108085400976958", swim="75086848877919" },
+        ["Katseye animation"] = { idle="108187809145790", idle2="72329200359275", walk="99182913548783", run="73117360545482", jump="103632305262747", fall="127802717128367", climb="106213237973858", swim="134148268480210" },
+        ["Stylish animation"] = { idle="10921272275", idle2="10921273958", walk="10921283326", run="10921276116", jump="10921279832", fall="10921278648", climb="10921271391", swim="10921281000" },
+        ["Furry Animation"] = { idle="111821292044705", idle2="90705157329932", walk="104011441852459", run="87770060317862", jump="102635582722041", fall="137079985547592", climb="76660530164497", swim="99909547692332" },
+        ["Catwalk Glam"] = { idle="133806214992291", idle2="94970088341563", walk="913402848", run="913376220", jump="116936326516985", fall="507767968", climb="507765644", swim="913384386" },
+        ["Pirate Animation"] = { idle="750781874", idle2="750782770", walk="750785693", run="750783738", jump="", fall="750780242", climb="750779899", swim="750784579" },
+        ["Cartoony"] = { idle="10921071918", idle2="10921072875", walk="10921082452", run="10921076136", jump="10921078135", fall="10921077030", climb="10921070953", swim="10921079380" },
+        ["Mr. Toilet"] = { idle="4417977954", idle2="4417978624", walk="10921255446", run="4417979645", jump="10921252123", fall="10921251156", climb="10921247141", swim="10921253142" },
+        ["Old School"] = { idle="10921230744", idle2="10921232093", walk="10921244891", run="10921240218", jump="10921242013", fall="10921241244", climb="10921229866", swim="10921243048" },
+        ["Elder Animation"] = { idle="10921101664", idle2="10921102574", walk="10921111375", run="10921104374", jump="10921107367", fall="10921105765", climb="10921100400", swim="10921108971" },
+        ["Ninja Animation"] = { idle="10921155160", idle2="10921155867", walk="10921162768", run="10921157929", jump="10921160088", fall="10921159222", climb="10921154678", swim="10921161002" },
+        ["Amazon Unboxed"] = { idle="98281136301627", idle2="138183121662404", walk="90478085024465", run="134824450619865", jump="121454505477205", fall="94788218468396", climb="121145883950231", swim="105962919001086" },
+        ["Dancing Life"] = { idle="92849173543269", idle2="132238900951109", walk="73718308412641", run="135515454877967", jump="78508480717326", fall="78147885297412", climb="129447497744818", swim="110657013921774" },
+        ["Wicked Popular"] = { idle="118832222982049", idle2="76049494037641", walk="92072849924640", run="72301599441680", jump="104325245285198", fall="121152442762481", climb="131326830509784", swim="99384245425157" },
+        ["Glow Motion"] = { idle="137764781910579", idle2="96439737641086", walk="85809016093530", run="101925097435036", jump="74159004634379", fall="98070939608691", climb="108236155509584", swim="83003487432457" },
+        ["Toy Animation"] = { idle="10921301576", idle2="10921302207", walk="10921312010", run="10921306285", jump="10921308158", fall="10921307241", climb="10921300839", swim="10921309319" },
+        ["NFL Animation"] = { idle="92080889861410", idle2="74451233229259", walk="110358958299415", run="117333533048078", jump="119846112151352", fall="129773241321032", climb="134630013742019", swim="132697394189921" },
+        ["Adidas Community"] = { idle="122257458498464", idle2="102357151005774", walk="122150855457006", run="82598234841035", jump="75290611992385", fall="98600215928904", climb="88763136693023", swim="133308483266208" },
+        ["Vampire"] = { idle="10921315373", idle2="10921316709", walk="10921326949", run="10921320299", jump="10921322186", fall="10921321317", climb="10921314188", swim="10921324408" },
+        ["Zombie"] = { idle="10921344533", walk="10921355261", run="616163682", jump="10921351278", fall="10921350320", climb="10921343576", swim="10921352344" },
+        ["Levitation"] = { idle="10921132962", idle2="10921133721", walk="10921140719", run="10921135644", fall="10921136539", climb="10921132092", swim="10921138209" },
+        ["Mage Animation"] = { idle="707742142", walk="707897309", run="707861613", jump="707853694", fall="707829716", climb="707826056", swim="707876443" },
+        ["Bubbly Animation"] = { idle="910004836", walk="910034870", run="910025107", jump="910016857", fall="910001910", climb="909997997", swim="910028158" },
+        ["Adidas Aura"] = { idle="110211186840347", idle2="114191137265065", walk="83842218823011", run="118320322718866", jump="109996626521204", fall="95603166884636", climb="97824616490448", swim="134530128383903" },
+        ["Scary Horror"] = { idle="110716645240147", idle2="", walk="96548641981563", run="71773139739223", jump="122088581868738", fall="133068673740293", climb="71353493735583", swim="113715375454663" },
+    }
+
+    local SLOT_KEYS  = { "idle", "idle2", "walk", "run", "jump", "fall", "climb", "swim" }
+    local FOLDERS    = { "idle", "walk", "run", "jump", "fall", "climb", "swim" }
+    local ANIM_NAME  = {
+        walk = "WalkAnim", run = "RunAnim", jump = "JumpAnim",
+        fall = "FallAnim", climb = "ClimbAnim", swim = "Swim",
+    }
+    local LINK       = { idle = "idle2", walk = "run" }   -- Idle also carries Idle2, Walk also carries Run
+    local SLOT_LABEL = { idle = "Idle", walk = "Walk", jump = "Jump", fall = "Fall", climb = "Climb", swim = "Swim" }
+    local CHIPS      = {
+        { "pack", "Full pack" }, { "idle", "Idle" }, { "walk", "Walk" }, { "jump", "Jump" },
+        { "fall", "Fall" }, { "climb", "Climb" }, { "swim", "Swim" },
+    }
+    local CUSTOM_KEYS = { "idle", "walk", "jump", "fall", "climb", "swim" }
+
+    -- Imported (store) packs are saved between sessions
+    local UGCStore = {}   -- [packName] = { bundleId = , data = { idle = ... }, t = }
+    do
+        local saved = ReadSaved(UGC_FILE)
+        if saved then
+            for name, rec in pairs(saved) do
+                if type(name) == "string" and type(rec) == "table" and type(rec.data) == "table"
+                    and not AnimationPacks[name] then
+                    local clean = {}
+                    for _, k in ipairs(SLOT_KEYS) do
+                        if HasId(rec.data[k]) then clean[k] = tostring(rec.data[k]) end
+                    end
+                    if clean.idle or clean.walk then
+                        UGCStore[name]       = { bundleId = rec.bundleId, data = clean, t = rec.t }
+                        AnimationPacks[name] = clean
+                    end
+                end
+            end
+        end
+    end
+
+    local PackNames, PackRank = {}, {}
+    local function SortPacks()
+        table.sort(PackNames, function(a, b) return a:lower() < b:lower() end)
+        PackRank = {}
+        for i, n in ipairs(PackNames) do PackRank[n] = i end
+    end
+    for name in pairs(AnimationPacks) do PackNames[#PackNames + 1] = name end
+    SortPacks()
+
+    local function RegisterPack(name, data)
+        AnimationPacks[name] = data
+        local exists = false
+        for _, n in ipairs(PackNames) do
+            if n == name then exists = true; break end
+        end
+        if not exists then PackNames[#PackNames + 1] = name end
+        SortPacks()
+    end
+
+    local function UnregisterPack(name)
+        AnimationPacks[name] = nil
+        for i, n in ipairs(PackNames) do
+            if n == name then table.remove(PackNames, i); break end
+        end
+        SortPacks()
+    end
+
+    ------------------------------------------------------------
+    -- Favorites + saved selection
+    ------------------------------------------------------------
+    local Favs = ReadSaved(FAV_FILE_A) or {}
+    local function SaveFavs() WriteSaved(FAV_FILE_A, Favs) end
+
+    local sel = { pack = nil, slots = {}, names = {} }
+    if Settings.animAuto then
+        local d = ReadSaved(SEL_FILE)
+        if d then
+            if type(d.pack) == "string" and AnimationPacks[d.pack] then sel.pack = d.pack end
+            if type(d.slots) == "table" then
+                for _, k in ipairs(SLOT_KEYS) do
+                    local v = d.slots[k]
+                    if (type(v) == "string" or type(v) == "number") and HasId(v) then
+                        sel.slots[k] = tostring(v)
+                    end
+                end
+            end
+            if type(d.slotNames) == "table" then
+                for _, k in ipairs(SLOT_KEYS) do
+                    local v = d.slotNames[k]
+                    if type(v) == "string" and sel.slots[k] then sel.names[k] = v end
+                end
+            end
+        end
+        -- Run / Idle2 only exist as part of a custom Walk / Idle pick
+        if not sel.slots.walk or sel.names.run ~= sel.names.walk then
+            sel.slots.run, sel.names.run = nil, nil
+        end
+        if not sel.slots.idle or sel.names.idle2 ~= sel.names.idle then
+            sel.slots.idle2, sel.names.idle2 = nil, nil
+        end
+    end
+
+    local function SaveSel()
+        local s, n = {}, {}
+        for _, k in ipairs(SLOT_KEYS) do
+            if HasId(sel.slots[k]) then s[k] = tostring(sel.slots[k]) end
+            if type(sel.names[k]) == "string" then n[k] = sel.names[k] end
+        end
+        WriteSaved(SEL_FILE, { pack = sel.pack or "", slots = s, slotNames = n })
+    end
+
+    -- pack data + custom slots = what the Animate script should use
+    local function Effective()
+        local base = {}
+        local pd = sel.pack and AnimationPacks[sel.pack]
+        if pd then
+            for k, v in pairs(pd) do
+                if HasId(v) then base[k] = v end
+            end
+        end
+        -- a custom idle / walk brings its own idle2 / run, never the old pack's
+        if sel.slots.idle then base.idle2 = nil end
+        if sel.slots.walk then base.run = nil end
+        for slot, id in pairs(sel.slots) do
+            if HasId(id) then base[slot] = id end
+        end
+        return base
+    end
+
+    ------------------------------------------------------------
+    -- Engine: patches the Animate script's Animation objects
+    ------------------------------------------------------------
+    local backup, lastSig, lastScript = nil, nil, nil
+    local reloadGen, charGen = 0, 0
+
+    local function Ensure(animScript)
+        if backup and backup.script == animScript then return end
+        backup = { script = animScript, ids = {}, weights = {}, created = {} }
+        for _, folder in ipairs(animScript:GetChildren()) do
+            for _, child in ipairs(folder:GetChildren()) do
+                if child:IsA("Animation") then
+                    table.insert(backup.ids, { obj = child, id = child.AnimationId })
+                    local w = child:FindFirstChild("Weight")
+                    if w and w:IsA("NumberValue") then
+                        table.insert(backup.weights, { obj = w, val = w.Value })
+                    end
+                end
+            end
+        end
+    end
+
+    local function SetWeight(anim, value)
+        local w = anim:FindFirstChild("Weight")
+        if not (w and w:IsA("NumberValue")) then
+            w = Instance.new("NumberValue")
+            w.Name = "Weight"
+            w.Value = value
+            w.Parent = anim
+            if backup then table.insert(backup.created, w) end
+        else
+            w.Value = value
+        end
+    end
+
+    -- Roblox picks Animation1 / Animation2 by Weight every time the idle loop ends
+    local function PatchIdle(folder, idle, idle2)
+        local a1 = folder:FindFirstChild("Animation1")
+        local a2 = folder:FindFirstChild("Animation2")
+        if not (a1 and a1:IsA("Animation")) then
+            a1 = Instance.new("Animation")
+            a1.Name = "Animation1"
+            a1.Parent = folder
+            if backup then table.insert(backup.created, a1) end
+        end
+        if not (a2 and a2:IsA("Animation")) then
+            a2 = Instance.new("Animation")
+            a2.Name = "Animation2"
+            a2.Parent = folder
+            if backup then table.insert(backup.created, a2) end
+        end
+
+        a1.AnimationId = Rbx(idle)
+        SetWeight(a1, 9)
+        if HasId(idle2) then
+            a2.AnimationId = Rbx(idle2)
+            SetWeight(a2, 1)
+        else
+            a2.AnimationId = Rbx(idle)
+            SetWeight(a2, 0)   -- weight 0 = never picked
+        end
+
+        for _, c in ipairs(folder:GetChildren()) do
+            if c:IsA("Animation") and c ~= a1 and c ~= a2 then
+                c.AnimationId = Rbx(idle)
+                SetWeight(c, 0)
+            end
+        end
+    end
+
+    local function PatchSimple(folder, folderName, animId)
+        local found = false
+        for _, c in ipairs(folder:GetChildren()) do
+            if c:IsA("Animation") then
+                c.AnimationId = Rbx(animId)
+                found = true
+            end
+        end
+        if not found then
+            local a = Instance.new("Animation")
+            a.Name = ANIM_NAME[folderName] or (folderName .. "Anim")
+            a.AnimationId = Rbx(animId)
+            a.Parent = folder
+            if backup then table.insert(backup.created, a) end
+        end
+    end
+
+    local function Revert()
+        if not backup then return end
+        for _, e in ipairs(backup.ids) do
+            if e.obj and e.obj.Parent then pcall(function() e.obj.AnimationId = e.id end) end
+        end
+        for _, e in ipairs(backup.weights) do
+            if e.obj and e.obj.Parent then pcall(function() e.obj.Value = e.val end) end
+        end
+        for _, inst in ipairs(backup.created) do
+            pcall(function() inst:Destroy() end)
+        end
+        backup.created = {}
+    end
+
+    local function Patch(animScript, d)
+        Ensure(animScript)
+        Revert()
+        local mapping = {
+            idle = d.idle, walk = d.walk, run = d.run or d.walk,
+            jump = d.jump, fall = d.fall, climb = d.climb, swim = d.swim,
+        }
+        for _, name in ipairs(FOLDERS) do
+            local folder = animScript:FindFirstChild(name)
+            local id = mapping[name]
+            if folder and HasId(id) then
+                if name == "idle" then
+                    PatchIdle(folder, id, d.idle2)
+                else
+                    PatchSimple(folder, name, id)
+                end
+            end
+        end
+    end
+
+    -- Switching Animate off and on again makes it read the new ids.
+    -- It is always switched back on (never leaves the character frozen).
+    local function Reload(animScript, animator, fn)
+        reloadGen += 1
+        local gen = reloadGen
+        animScript.Disabled = true
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            pcall(function() track:Stop(0) end)
+        end
+        pcall(fn)
+        task.delay(0.05, function()
+            if gen == reloadGen and animScript.Parent then
+                animScript.Disabled = false
+            end
+        end)
+    end
+
+    local function Signature(d)
+        local parts = {}
+        for _, k in ipairs(SLOT_KEYS) do parts[#parts + 1] = k .. "=" .. tostring(d[k]) end
+        return table.concat(parts, "|")
+    end
+
+    -- returns: "applied" / "restored" / "same" / "idle" / "r6" / "noanim" / "nochar"
+    local function Resolve()
+        local char = LocalPlayer.Character
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum then return "nochar" end
+        if hum.RigType == Enum.HumanoidRigType.R6 then return "r6" end
+        local animScript = char:FindFirstChild("Animate")
+        local animator   = hum:FindFirstChildOfClass("Animator")
+        if not animScript or not animator then return "noanim" end
+
+        local eff = Effective()
+        if next(eff) then
+            local sig = Signature(eff)
+            if sig == lastSig and lastScript == animScript then return "same" end
+            lastSig, lastScript = sig, animScript
+            Reload(animScript, animator, function() Patch(animScript, eff) end)
+            return "applied"
+        end
+
+        lastSig, lastScript = nil, nil
+        if backup and backup.script == animScript then
+            Reload(animScript, animator, function()
+                Revert()
+                backup = nil
+            end)
+            return "restored"
+        end
+        backup = nil
+        return "idle"
+    end
+
+    function Anm.Push()
+        local ok, r = pcall(Resolve)
+        if ok then return r end
+        return "error"
+    end
+
+    -- after a respawn the new character gets the picked animations again
+    table.insert(Conns, LocalPlayer.CharacterAdded:Connect(function(char)
+        backup, lastSig, lastScript = nil, nil, nil
+        charGen += 1
+        local my = charGen
+        local hum = char:WaitForChild("Humanoid", 10)
+        local a   = char:WaitForChild("Animate", 10)
+        if not hum or not a or my ~= charGen then return end
+        task.wait(0.5)
+        if my ~= charGen or not char.Parent or hum.Health <= 0 or not running then return end
+        if next(Effective()) then Anm.Push() end
+    end))
+
+    -- gives the normal animations back (the saved pick stays on disk)
+    function Anm.Shutdown()
+        local b = backup
+        if not (b and b.script and b.script.Parent) then return end
+        local hum = b.script.Parent:FindFirstChildOfClass("Humanoid")
+        local animator = hum and hum:FindFirstChildOfClass("Animator")
+        if not animator then return end
+        Reload(b.script, animator, function()
+            Revert()
+            backup = nil
+        end)
+    end
+
+    function Anm.AutoApply()
+        if next(Effective()) then
+            task.delay(0.8, function()
+                if running then Anm.Push() end
+            end)
+        end
+    end
+
+    ------------------------------------------------------------
+    -- Selecting packs / slots
+    ------------------------------------------------------------
+    local RefreshAll   -- assigned when the page is built
+
+    local function Announce(r, label)
+        if r == "r6" then
+            ShowToast("Animation packs need an R15 avatar", 2.5, "err")
+        elseif r == "noanim" then
+            ShowToast("This game has no default Animate script", 2.5, "warn")
+        elseif r == "applied" then
+            ShowToast("Applied  " .. label, 1.4, "ok")
+        elseif r == "restored" then
+            ShowToast("Back to default animations", 1.4, "ok")
+        end
+    end
+
+    local function ApplySelection(label)
+        SaveSel()
+        if RefreshAll then RefreshAll() end
+        Announce(Anm.Push(), label)
+    end
+
+    local function TogglePack(name)
+        if sel.pack == name then
+            sel.pack = nil
+        else
+            sel.pack = name
+            -- a new pack: every slot follows it again
+            for _, k in ipairs(SLOT_KEYS) do
+                sel.slots[k], sel.names[k] = nil, nil
+            end
+        end
+        ApplySelection(sel.pack or "custom picks")
+    end
+
+    local function PickSlot(slot, packName)
+        local lk = LINK[slot]
+        if sel.names[slot] == packName then   -- tapping the picked one again clears it
+            sel.slots[slot], sel.names[slot] = nil, nil
+            if lk then sel.slots[lk], sel.names[lk] = nil, nil end
+            return ApplySelection(SLOT_LABEL[slot])
+        end
+        local pd = AnimationPacks[packName]
+        local id = pd and pd[slot]
+        if not HasId(id) then
+            ShowToast(packName .. " has no " .. SLOT_LABEL[slot] .. " animation", 2, "warn")
+            return
+        end
+        sel.slots[slot], sel.names[slot] = tostring(id), packName
+        if lk then
+            local lid = pd[lk]
+            if HasId(lid) then
+                sel.slots[lk], sel.names[lk] = tostring(lid), packName
+            else
+                sel.slots[lk], sel.names[lk] = nil, nil
+            end
+        end
+        ApplySelection(SLOT_LABEL[slot] .. ": " .. packName)
+    end
+
+    local function ResetAll()
+        sel.pack = nil
+        for _, k in ipairs(SLOT_KEYS) do
+            sel.slots[k], sel.names[k] = nil, nil
+        end
+        ApplySelection("")
+    end
+
+    local function StatusText()
+        local n = 0
+        for _, k in ipairs(CUSTOM_KEYS) do
+            if sel.names[k] then n += 1 end
+        end
+        if sel.pack and n > 0 then return sel.pack .. " + " .. tostring(n) .. " custom" end
+        if sel.pack then return sel.pack end
+        if n > 0 then return tostring(n) .. " custom slot" .. (n == 1 and "" or "s") end
+        return "Default animations"
+    end
+
+    function Anm.Summary()
+        return StatusText()
+    end
+
+    ------------------------------------------------------------
+    -- Roblox store: search animation bundles and import them
+    ------------------------------------------------------------
+    local ASSET_TYPE_IDS = {
+        [48] = "climb", [50] = "fall", [51] = "idle", [52] = "jump",
+        [53] = "run",   [54] = "swim", [55] = "walk",
+    }
+    local DESC_PROP = {
+        idle = "IdleAnimation", walk = "WalkAnimation", run = "RunAnimation", jump = "JumpAnimation",
+        fall = "FallAnimation", climb = "ClimbAnimation", swim = "SwimAnimation",
+    }
+    local SIMPLE_FOLDER = { walk = "walk", run = "run", jump = "jump", fall = "fall", climb = "climb", swim = "swim" }
+
+    local function Digits(id)
+        if id == nil then return nil end
+        local s = tostring(id)
+        if s == "" then return nil end
+        local d = s:match("%d+")
+        if d and d ~= "0" then return d end
+        return nil
+    end
+
+    -- which animation slot is this item of a bundle?
+    local function ClassifyItem(item)
+        local n = tonumber(item.AssetType)
+        if n and ASSET_TYPE_IDS[n] then return ASSET_TYPE_IDS[n] end
+
+        local lt = string.lower(tostring(item.AssetType or "")):gsub("[%s_%-]", "")
+        lt = lt:gsub("animation", "")
+        if DESC_PROP[lt] then return lt end
+        if lt ~= "" then return nil end   -- a known type that is not an animation slot
+
+        local nm = string.lower(tostring(item.Name or ""))
+        for _, k in ipairs({ "swim", "idle", "walk", "run", "jump", "fall", "climb" }) do
+            if nm:find(k, 1, true) then return k end
+        end
+        return nil
+    end
+
+    -- main way: build an R15 dummy from a HumanoidDescription and read its Animate script
+    local function ReadFromDummy(slots)
+        local out = {}
+        local dummy
+        pcall(function()
+            local desc = Instance.new("HumanoidDescription")
+            for slot, id in pairs(slots) do
+                local prop = DESC_PROP[slot]
+                if prop then desc[prop] = tonumber(id) end
+            end
+            dummy = Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R15)
+            local animate = dummy and dummy:FindFirstChild("Animate")
+            if not animate then return end
+
+            if slots.idle then
+                local f = animate:FindFirstChild("idle")
+                if f then
+                    local a1 = f:FindFirstChild("Animation1")
+                    local a2 = f:FindFirstChild("Animation2")
+                    out.idle  = a1 and Digits(a1.AnimationId) or nil
+                    out.idle2 = a2 and Digits(a2.AnimationId) or nil
+                    if out.idle2 == out.idle then out.idle2 = nil end
+                end
+            end
+
+            for slot, folderName in pairs(SIMPLE_FOLDER) do
+                if slots[slot] then
+                    local f = animate:FindFirstChild(folderName)
+                    if f then
+                        for _, c in ipairs(f:GetChildren()) do
+                            if c:IsA("Animation") then
+                                local id = Digits(c.AnimationId)
+                                if id then out[slot] = id; break end
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+        if dummy then pcall(function() dummy:Destroy() end) end
+        return out
+    end
+
+    -- fallback: load the asset itself and read the Animation objects inside (data only)
+    local function ReadViaObjects(assetId)
+        local list = {}
+        pcall(function()
+            local objs = game:GetObjects("rbxassetid://" .. tostring(assetId))
+            if objs and objs[1] then
+                local function take(o)
+                    if o:IsA("Animation") then
+                        local id = Digits(o.AnimationId)
+                        if id then list[#list + 1] = { name = o.Name, id = id } end
+                    end
+                end
+                take(objs[1])
+                for _, d in ipairs(objs[1]:GetDescendants()) do take(d) end
+            end
+        end)
+        return list
+    end
+
+    -- returns data, bundleName   or   nil, reason
+    local function ResolveBundle(bundleId)
+        local id = tonumber(bundleId)
+        if not id then return nil, "bad id" end
+        if not AssetSvc then return nil, "AssetService is not available" end
+
+        local okD, details = pcall(function() return AssetSvc:GetBundleDetailsAsync(id) end)
+        if not okD then
+            task.wait(1.5)
+            okD, details = pcall(function() return AssetSvc:GetBundleDetailsAsync(id) end)
+        end
+        if not okD or type(details) ~= "table" or type(details.Items) ~= "table" then
+            return nil, "bundle not found"
+        end
+
+        local slots = {}
+        for _, item in ipairs(details.Items) do
+            local slot = ClassifyItem(item)
+            if slot and not slots[slot] then slots[slot] = item.Id end
+        end
+        if not next(slots) then return nil, "not an animation bundle" end
+
+        local data = ReadFromDummy(slots)
+
+        for slot, assetId in pairs(slots) do
+            if not data[slot] then
+                local found = ReadViaObjects(assetId)
+                if slot == "idle" then
+                    for _, f in ipairs(found) do
+                        if f.name == "Animation1" and not data.idle then data.idle = f.id end
+                        if f.name == "Animation2" and not data.idle2 then data.idle2 = f.id end
+                    end
+                    if not data.idle and found[1] then data.idle = found[1].id end
+                elseif found[1] then
+                    data[slot] = found[1].id
+                end
+            end
+        end
+
+        if not data.idle and data.idle2 then data.idle, data.idle2 = data.idle2, nil end
+        for k, v in pairs(data) do
+            if not HasId(v) then data[k] = nil end
+        end
+        if not next(data) then return nil, "no animations found" end
+
+        return data, tostring(details.Name or "")
+    end
+
+    -- imports a bundle and registers it. returns packName   or   nil, reason
+    local function ImportBundle(bundleId, nameHint)
+        local data, second = ResolveBundle(bundleId)
+        if not data then return nil, second end
+
+        local key  = tostring(bundleId)
+        local base = (second ~= "" and second) or nameHint or ("Bundle " .. key)
+        base = base:gsub("^%s+", ""):gsub("%s+$", "")
+        if base == "" then base = "Bundle " .. key end
+
+        if AnimationPacks[base] and not UGCStore[base] then
+            base = base .. " (Store)"   -- same name as a built-in pack
+        end
+        if UGCStore[base] and tostring(UGCStore[base].bundleId) ~= key then
+            base = base .. " #" .. key:sub(-4)   -- same name, different bundle
+        end
+
+        UGCStore[base] = { bundleId = tonumber(bundleId) or bundleId, data = data, t = os.time() }
+        WriteSaved(UGC_FILE, UGCStore)
+        RegisterPack(base, data)
+        return base
+    end
+
+    local function EntryPrice(e)
+        local status = string.lower(tostring(e.PriceStatus or e.ItemStatus or ""))
+        local price  = tonumber(e.Price) or tonumber(e.LowestPrice)
+        if status:find("free", 1, true) or price == 0 then return "free", 0 end
+        if status:find("off", 1, true) or status:find("reseller", 1, true) then return "off", nil end
+        if price then return "paid", price end
+        return nil, nil
+    end
+
+    -- catalog search. returns list of { Id, Name, Kind, Amount }   or   nil, reason
+    local function CatalogSearch(keyword)
+        if not AvatarSvc then return nil, "unavailable" end
+
+        local okP, params = pcall(function() return CatalogSearchParams.new() end)
+        if not okP or not params then return nil, "unavailable" end
+        pcall(function() params.SearchKeyword  = keyword or "" end)
+        pcall(function() params.BundleTypes    = { Enum.BundleType.Animations } end)
+        pcall(function() params.IncludeOffSale = true end)
+        pcall(function() params.Limit          = 30 end)
+        pcall(function() params.SortType       = Enum.CatalogSortType.Relevance end)
+
+        local okS, pages = pcall(function() return AvatarSvc:SearchCatalog(params) end)
+        if not okS or not pages then
+            task.wait(1.5)   -- most likely a rate limit: try once more
+            okS, pages = pcall(function() return AvatarSvc:SearchCatalog(params) end)
+        end
+        if not okS or not pages then return nil, "search failed" end
+
+        local out, seen = {}, {}
+        local fetched = 0
+        while true do
+            local okC, page = pcall(function() return pages:GetCurrentPage() end)
+            if not okC or type(page) ~= "table" then break end
+            fetched += 1
+            for _, e in ipairs(page) do
+                if type(e) == "table" and e.Id and not seen[e.Id] then
+                    seen[e.Id] = true
+                    local kind, amount = EntryPrice(e)
+                    out[#out + 1] = {
+                        Id = e.Id, Name = tostring(e.Name or ("Bundle " .. tostring(e.Id))),
+                        Kind = kind, Amount = amount,
+                    }
+                end
+            end
+            local okF, finished = pcall(function() return pages.IsFinished end)
+            if #out >= 20 or fetched >= 4 or (okF and finished) then break end
+            if not pcall(function() pages:AdvanceToNextPageAsync() end) then break end
+        end
+        return out
+    end
+
+    -- "123456" or a link with /bundles/123456
+    local function ParsePasted(text)
+        local id = text:match("bundles/(%d+)")
+        if not id and text:match("^%d+$") and #text >= 5 then id = text end
+        return id
+    end
+
+    local function Trim(s)
+        return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+    end
+
+    ------------------------------------------------------------
+    -- Interface: header button (Reset) and the page itself
+    ------------------------------------------------------------
+    function Anm.BuildHeader(HeaderRow, PADX)
+        local b = New("TextButton", {
+            Text = "", AutoButtonColor = false, BackgroundColor3 = C.RED, BorderSizePixel = 0, Visible = false,
+            AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -PADX, 0, 5),
+            Size = UDim2.fromOffset(MOB and 78 or 110, MOB and 28 or 34),
+        }, HeaderRow)
+        Corner(b, 10)
+        Label({
+            Text = "Reset", Font = Enum.Font.GothamBold, TextSize = MOB and 12 or 14,
+            TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1),
+        }, b)
+        HoverTint(b, C.RED, C.RED_HOVER)
+        b.MouseButton1Click:Connect(ResetAll)
+        UI.AnimReset = b
+    end
+
+    function Anm.BuildPage(Content, PADX)
+        local ROW_ACTIVE = Color3.fromRGB(22, 52, 42)
+        local rowH  = MOB and 34 or 40
+        local chipH = MOB and 26 or 30
+        local hintH = 16
+        local topOff = chipH + 4 + hintH + 4
+
+        local target = "pack"   -- which chip is selected: "pack" or a slot key
+        local rows   = {}       -- [packName] = { btn, stroke, ring, dot, star }
+        local curQ   = ""       -- lowercase search text
+        local lastRaw = nil     -- search text the store state belongs to
+
+        local Page = New("Frame", {
+            Name = "AnimPage", Position = UDim2.new(0, PADX, 0, GRID_Y),
+            Size = UDim2.new(1, -PADX * 2, 1, -(GRID_Y + FOOT_H + 2)),
+            BackgroundTransparency = 1, Visible = false,
+        }, Content)
+        UI.AnimPage = Page
+
+        -- chips: what the next tap on a pack changes -------------------
+        local ChipBar = New("ScrollingFrame", {
+            Size = UDim2.new(1, 0, 0, chipH + 4), BackgroundTransparency = 1, BorderSizePixel = 0,
+            ScrollBarThickness = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.X,
+            ScrollingDirection = Enum.ScrollingDirection.X,
+        }, Page)
+        New("UIListLayout", {
+            FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+            VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
+        }, ChipBar)
+
+        local chips = {}
+        for i, def in ipairs(CHIPS) do
+            local b = New("TextButton", {
+                LayoutOrder = i, Text = def[2], Font = Enum.Font.GothamBold, TextSize = MOB and 11 or 12,
+                TextColor3 = C.SUB, BackgroundColor3 = C.PANEL, BorderSizePixel = 0, AutoButtonColor = false,
+                AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, chipH),
+            }, ChipBar)
+            Corner(b, 9)
+            Stroke(b, C.STROKE, 1, 0.45)
+            New("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, b)
+            -- small dot: this slot has its own pack
+            local dot = New("Frame", {
+                AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 9, 0, 3),
+                Size = UDim2.fromOffset(6, 6), BackgroundColor3 = C.GREEN, BorderSizePixel = 0, Visible = false,
+            }, b)
+            Corner(dot, "full")
+            chips[def[1]] = { btn = b, dot = dot }
+        end
+
+        local Hint = Label({
+            Position = UDim2.new(0, 2, 0, chipH + 4), Size = UDim2.new(1, -4, 0, hintH),
+            TextSize = MOB and 10 or 11, TextColor3 = C.MUTED, TextTruncate = Enum.TextTruncate.AtEnd,
+            Text = "",
+        }, Page)
+
+        -- pack list ----------------------------------------------------
+        local List = New("ScrollingFrame", {
+            Name = "AnimList", Position = UDim2.new(0, 0, 0, topOff), Size = UDim2.new(1, 0, 1, -topOff),
+            BackgroundTransparency = 1, BorderSizePixel = 0,
+            CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+            ScrollBarThickness = 4, ScrollBarImageColor3 = C.ACCENT, ScrollBarImageTransparency = 0.15,
+        }, Page)
+        New("UIListLayout", { Padding = UDim.new(0, MOB and 5 or 6), SortOrder = Enum.SortOrder.LayoutOrder }, List)
+        New("UIPadding", { PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) }, List)
+
+        local function IsRowActive(name)
+            if target == "pack" then return sel.pack == name end
+            return sel.names[target] == name
+        end
+
+        local function UpdateRows()
+            for idx, name in ipairs(PackNames) do
+                local r = rows[name]
+                if r then
+                    local fav   = Favs[name] == true
+                    local match = curQ == "" or name:lower():find(curQ, 1, true) ~= nil
+                    local avail = true
+                    if target ~= "pack" then
+                        local pd = AnimationPacks[name]
+                        avail = pd ~= nil and HasId(pd[target])
+                    end
+                    local active = IsRowActive(name)
+                    r.btn.Visible     = match and avail
+                    r.btn.LayoutOrder = (fav and 0 or 1000) + (PackRank[name] or idx)
+                    r.btn.BackgroundColor3 = active and ROW_ACTIVE or C.CARD
+                    r.stroke.Color        = active and C.GREEN or C.STROKE
+                    r.stroke.Transparency = active and 0.25 or 0.55
+                    r.ring.Color = active and C.GREEN or C.MUTED
+                    r.dot.Visible = active
+                    r.star.TextColor3 = fav and C.GOLD or C.SUB
+                end
+            end
+        end
+
+        RefreshAll = function()
+            for key, chip in pairs(chips) do
+                local isTarget = key == target
+                chip.btn.BackgroundColor3 = isTarget and C.ACCENT or C.PANEL
+                chip.btn.TextColor3 = isTarget and C.TEXT or C.SUB
+                chip.dot.Visible = key ~= "pack" and sel.names[key] ~= nil
+            end
+            if target == "pack" then
+                Hint.Text = "Tap a pack to use it. Tap it again to go back to default."
+            else
+                Hint.Text = "Only the " .. SLOT_LABEL[target] .. " animation changes. Tap the picked one again to clear it."
+            end
+            UpdateRows()
+            if currentTab == "anim" and UI.Result then UI.Result.Text = StatusText() end
+        end
+
+        for key, chip in pairs(chips) do
+            chip.btn.MouseButton1Click:Connect(function()
+                target = key
+                RefreshAll()
+                List.CanvasPosition = Vector2.new(0, 0)
+            end)
+        end
+
+        -- one row per pack
+        local AddRow
+        AddRow = function(name)
+            if rows[name] or not AnimationPacks[name] then return end
+            local isUGC = UGCStore[name] ~= nil
+
+            local btn = New("TextButton", {
+                Name = name, Text = "", AutoButtonColor = false, BackgroundColor3 = C.CARD,
+                BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, rowH), LayoutOrder = 1000,
+            }, List)
+            Corner(btn, MOB and 9 or 11)
+            local stroke = Stroke(btn, C.STROKE, 1, 0.55)
+
+            local ringF = New("Frame", {
+                AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.5, 0),
+                Size = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, BorderSizePixel = 0,
+            }, btn)
+            Corner(ringF, "full")
+            local ring = Stroke(ringF, C.MUTED, 1.5, 0)
+            local dot = New("Frame", {
+                AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+                Size = UDim2.fromOffset(8, 8), BackgroundColor3 = C.GREEN, BorderSizePixel = 0, Visible = false,
+            }, ringF)
+            Corner(dot, "full")
+
+            local rightW = 40 + (isUGC and 80 or 0)
+            Label({
+                Text = name, Font = Enum.Font.GothamMedium, TextSize = MOB and 12 or 13,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+                Position = UDim2.new(0, 38, 0, 0), Size = UDim2.new(1, -(38 + rightW), 1, 0),
+            }, btn)
+
+            local star = New("TextButton", {
+                Text = "\u{2605}", Font = Enum.Font.GothamBold, TextSize = MOB and 15 or 17, TextColor3 = C.SUB,
+                BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
+                AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0),
+                Size = UDim2.fromOffset(28, 28),
+            }, btn)
+
+            if isUGC then
+                Label({
+                    Text = "STORE", Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = C.ACCENT2,
+                    TextXAlignment = Enum.TextXAlignment.Right,
+                    AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -76, 0.5, 0),
+                    Size = UDim2.fromOffset(40, 14),
+                }, btn)
+                local del = New("TextButton", {
+                    Text = "\u{00D7}", Font = Enum.Font.GothamBold, TextSize = 20, TextColor3 = C.RED,
+                    BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
+                    AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -38, 0.5, 0),
+                    Size = UDim2.fromOffset(28, 28),
+                }, btn)
+                del.MouseButton1Click:Connect(function()
+                    Anm.RemovePack(name)
+                end)
+            end
+
+            rows[name] = { btn = btn, stroke = stroke, ring = ring, dot = dot, star = star }
+
+            btn.MouseEnter:Connect(function()
+                if not IsRowActive(name) then Tween(btn, 0.1, { BackgroundColor3 = C.CARD_HOVER }) end
+            end)
+            btn.MouseLeave:Connect(function()
+                Tween(btn, 0.1, { BackgroundColor3 = IsRowActive(name) and ROW_ACTIVE or C.CARD })
+            end)
+            btn.MouseButton1Click:Connect(function()
+                if target == "pack" then TogglePack(name) else PickSlot(target, name) end
+            end)
+            star.MouseButton1Click:Connect(function()
+                Favs[name] = (not Favs[name]) or nil
+                SaveFavs()
+                UpdateRows()
+            end)
+        end
+
+        for _, name in ipairs(PackNames) do AddRow(name) end
+
+        -- store search: results appear under the saved packs ---------------
+        local STORE_BASE = 100000
+        local STORE_ROW_H = MOB and 34 or 38
+
+        local StoreHeader = Label({
+            LayoutOrder = STORE_BASE, Text = "ROBLOX STORE", Font = Enum.Font.GothamBold, TextSize = 10,
+            TextColor3 = C.ACCENT2, TextYAlignment = Enum.TextYAlignment.Bottom,
+            Size = UDim2.new(1, 0, 0, 22), Visible = false,
+        }, List)
+
+        local StoreAction = New("TextButton", {
+            LayoutOrder = STORE_BASE + 1, Text = "", Font = Enum.Font.GothamBold, TextSize = MOB and 12 or 13,
+            TextColor3 = C.ACCENT2, BackgroundColor3 = Color3.fromRGB(22, 32, 52), BorderSizePixel = 0,
+            AutoButtonColor = false, TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd, Size = UDim2.new(1, 0, 0, STORE_ROW_H), Visible = false,
+        }, List)
+        Corner(StoreAction, MOB and 9 or 11)
+        Stroke(StoreAction, C.ACCENT2, 1, 0.7)
+        New("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, StoreAction)
+
+        local StoreNote = Label({
+            LayoutOrder = STORE_BASE + 2, TextSize = MOB and 11 or 12, TextColor3 = C.SUB,
+            TextTruncate = Enum.TextTruncate.AtEnd, Size = UDim2.new(1, 0, 0, 22), Visible = false,
+        }, List)
+        New("UIPadding", { PaddingLeft = UDim.new(0, 4) }, StoreNote)
+
+        local storeGen, storeBusy, lastQuery, debounceGen = 0, false, nil, 0
+        local importing = {}
+
+        local function SetNote(text, color)
+            if text and text ~= "" then
+                StoreNote.Text = text
+                StoreNote.TextColor3 = color or C.SUB
+                StoreNote.Visible = true
+            else
+                StoreNote.Visible = false
+            end
+        end
+
+        local function ClearStoreResults()
+            for _, c in ipairs(List:GetChildren()) do
+                if c:IsA("GuiObject") and c:GetAttribute("StoreResult") then c:Destroy() end
+            end
+            lastQuery = nil
+        end
+
+        local function StoreUpdateAction()
+            local text = Trim(UI.Search.Text)
+            if text == "" or currentTab ~= "anim" then
+                StoreHeader.Visible = false
+                StoreAction.Visible = false
+                SetNote(nil)
+                return
+            end
+            StoreHeader.Visible = true
+            StoreAction.Visible = true
+            local pasted = ParsePasted(text)
+            if pasted then
+                StoreAction.Text = "Import bundle " .. pasted
+            elseif storeBusy then
+                StoreAction.Text = "Loading..."
+            else
+                StoreAction.Text = "Search in Roblox store: " .. text
+            end
+        end
+
+        local function FindImported(bundleId)
+            for name, rec in pairs(UGCStore) do
+                if tostring(rec.bundleId) == tostring(bundleId) then return name end
+            end
+            return nil
+        end
+
+        local function MarkImportedRows(bundleId)
+            for _, c in ipairs(List:GetChildren()) do
+                if c:IsA("GuiObject") and tostring(c:GetAttribute("StoreBundle")) == tostring(bundleId) then
+                    local lbl = c:FindFirstChild("NameLbl")
+                    if lbl then
+                        lbl.TextColor3 = C.GREEN
+                        if lbl.Text:sub(1, 6) ~= "Added " then lbl.Text = "Added  " .. lbl.Text end
+                    end
+                end
+            end
+        end
+
+        local function StoreImport(bundleId, nameHint)
+            local key = tostring(bundleId)
+            if importing[key] then return end
+            importing[key] = true
+            storeBusy = true
+            StoreAction.Visible = true
+            StoreAction.Text = "Loading..."
+            SetNote(nil)
+
+            task.spawn(function()
+                local okI, name, err = pcall(ImportBundle, bundleId, nameHint)
+                if not okI then name, err = nil, "error" end
+                importing[key] = nil
+                storeBusy = false
+                if not running then return end
+
+                if not name then
+                    StoreUpdateAction()
+                    SetNote("Could not import: " .. tostring(err), C.RED)
+                    ShowToast("Could not import that bundle", 2.5, "err")
+                    return
+                end
+
+                -- re-import of a known bundle: rebuild its row
+                local old = rows[name]
+                if old then pcall(function() old.btn:Destroy() end); rows[name] = nil end
+                AddRow(name)
+                MarkImportedRows(bundleId)
+                StoreUpdateAction()
+                ShowToast("Imported  " .. name, 1.6, "ok")
+
+                if target == "pack" then
+                    if sel.pack ~= name then
+                        TogglePack(name)
+                    else
+                        RefreshAll()
+                        Anm.Push()
+                    end
+                else
+                    PickSlot(target, name)
+                end
+            end)
+        end
+
+        local function AddStoreRow(entry, order)
+            local Row = New("Frame", {
+                LayoutOrder = STORE_BASE + 10 + order, Size = UDim2.new(1, 0, 0, STORE_ROW_H),
+                BackgroundColor3 = C.CARD, BorderSizePixel = 0,
+            }, List)
+            Corner(Row, MOB and 9 or 11)
+            Stroke(Row, C.STROKE, 1, 0.55)
+            Row:SetAttribute("StoreResult", true)
+            Row:SetAttribute("StoreBundle", tostring(entry.Id))
+
+            local imported = FindImported(entry.Id)
+            Label({
+                Name = "NameLbl", Text = (imported and "Added  " or "") .. entry.Name,
+                Font = Enum.Font.GothamMedium, TextSize = MOB and 12 or 13,
+                TextColor3 = imported and C.GREEN or C.TEXT, TextTruncate = Enum.TextTruncate.AtEnd,
+                Position = UDim2.new(0, 12, 0, 0), Size = UDim2.new(1, -92, 1, 0),
+            }, Row)
+
+            local tag = Label({
+                Font = Enum.Font.GothamBold, TextSize = MOB and 11 or 12, TextXAlignment = Enum.TextXAlignment.Right,
+                AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 0), Size = UDim2.new(0, 70, 1, 0),
+            }, Row)
+            if entry.Kind == "free" then
+                tag.Text, tag.TextColor3 = "Free", C.GREEN
+            elseif entry.Kind == "paid" then
+                tag.Text, tag.TextColor3 = "R$ " .. tostring(entry.Amount), C.GOLD
+            else
+                tag.Text, tag.TextColor3 = "-", C.SUB
+            end
+
+            local hit = New("TextButton", {
+                Text = "", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 3,
+            }, Row)
+            hit.MouseButton1Click:Connect(function()
+                StoreImport(entry.Id, entry.Name)
+            end)
+        end
+
+        local function RunStoreSearch(force)
+            local text = Trim(UI.Search.Text)
+            if text == "" then return end
+
+            local pasted = ParsePasted(text)
+            if pasted then
+                StoreImport(pasted)
+                return
+            end
+            if not force and text == lastQuery then return end
+
+            storeGen += 1
+            local my = storeGen
+            storeBusy = true
+            ClearStoreResults()
+            SetNote(nil)
+            StoreUpdateAction()
+
+            task.spawn(function()
+                local okC, list, err = pcall(CatalogSearch, text)
+                if not okC then list, err = nil, "error" end
+                if my ~= storeGen or not running then return end   -- the text changed meanwhile
+
+                storeBusy = false
+                StoreUpdateAction()
+
+                if not list then
+                    local msg = (err == "unavailable") and "Roblox store search isn't available here" or "Search failed, try again"
+                    SetNote(msg, C.RED)
+                    return
+                end
+                lastQuery = text
+                if #list == 0 then
+                    SetNote("No animation bundles found", C.SUB)
+                    return
+                end
+                for i, e in ipairs(list) do AddStoreRow(e, i) end
+            end)
+        end
+
+        StoreAction.MouseButton1Click:Connect(function() RunStoreSearch(true) end)
+        Anm.StoreSearch = RunStoreSearch
+
+        -- called by ApplyFilter every time the search text (or the tab) changes
+        function Anm.Filter()
+            local raw = Trim(UI.Search.Text)
+            curQ = raw:lower()
+            UpdateRows()
+
+            if raw ~= lastRaw then
+                lastRaw = raw
+                storeGen += 1
+                storeBusy = false
+                ClearStoreResults()
+                SetNote(nil)
+                debounceGen += 1
+                local my = debounceGen
+                -- a moment after typing stops, the store is searched automatically
+                if #raw >= 3 and not ParsePasted(raw) then
+                    task.delay(1.2, function()
+                        if running and my == debounceGen and currentTab == "anim"
+                            and Trim(UI.Search.Text) == raw then
+                            RunStoreSearch(false)
+                        end
+                    end)
+                end
+            end
+            StoreUpdateAction()
+            if UI.Result then UI.Result.Text = StatusText() end
+        end
+
+        -- deleting an imported pack
+        function Anm.RemovePack(name)
+            if not UGCStore[name] then return end
+            for _, k in ipairs(SLOT_KEYS) do
+                if sel.names[k] == name then sel.slots[k], sel.names[k] = nil, nil end
+            end
+            if sel.pack == name then sel.pack = nil end
+
+            UGCStore[name] = nil
+            WriteSaved(UGC_FILE, UGCStore)
+            UnregisterPack(name)
+
+            local r = rows[name]
+            if r then pcall(function() r.btn:Destroy() end) end
+            rows[name] = nil
+            if Favs[name] then Favs[name] = nil; SaveFavs() end
+
+            SaveSel()
+            RefreshAll()
+            Anm.Push()
+            ShowToast("Removed  " .. name, 1.4, "ok")
+        end
+
+        RefreshAll()
+    end
+end
+Anm.Install()
+
+
+----------------------------------------------------------------
 -- Interface: sidebar
 ----------------------------------------------------------------
 local function NavButton(parent, key, text, pos, withCount)
@@ -1679,6 +2932,7 @@ local function BuildSidebar()
     NavButton(Sidebar, "fav",      "Favorites", UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP),      true)
     NavButton(Sidebar, "pop",      "Popular",   UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP * 2),  true)
     NavButton(Sidebar, "recent",   "Recent",    UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP * 3),  true)
+    NavButton(Sidebar, "anim",     "Animations", UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP * 4), false)
     NavButton(Sidebar, "settings", "Settings",  UDim2.new(0, 10, 1, -(NPH + 12 + NAV_H + 8)), false)
 
     -- Now playing card
@@ -1924,20 +3178,23 @@ local function BuildSettings(Content)
     end)
     Toggle(Row(11, "Keep playing while moving", "Emote does not stop when you walk or jump", 110), "keepOnMove")
 
-    Section(12, "DATA")
-    Action(Row(13, "Recent history", "Forget the emotes you played", 130), "Clear", false, function()
+    Section(12, "ANIMATION")
+    Toggle(Row(13, "Remember animations", "Re-apply your picked pack next time you run it", 110), "animAuto")
+
+    Section(14, "DATA")
+    Action(Row(15, "Recent history", "Forget the emotes you played", 130), "Clear", false, function()
         table.clear(Recent)
         RebuildRecentIndex()
         SaveRecent()
         ApplyFilter()
         ShowToast("Recent history cleared", 1.5, "ok")
     end)
-    Action(Row(14, "Unload script", "Remove the menu until you run it again", 130), "Unload", true, function()
+    Action(Row(16, "Unload script", "Remove the menu until you run it again", 130), "Unload", true, function()
         Unload()
     end)
 
     Label({
-        LayoutOrder = 15,
+        LayoutOrder = 17,
         Text = MOB and "Cryptic Emotes  |  UI v3" or "Cryptic Emotes  |  UI v3  |  Press \",\" anywhere to toggle the menu",
         TextSize = 11, TextColor3 = C.MUTED, Size = UDim2.new(1, 0, 0, 26),
         TextXAlignment = Enum.TextXAlignment.Center,
@@ -2007,6 +3264,9 @@ local function BuildContent()
         Tween(ringStroke, 0.15, { Color = C.SUB })
         Tween(handle, 0.15, { BackgroundColor3 = C.SUB })
     end)
+    UI.Search.FocusLost:Connect(function(enter)
+        if enter and currentTab == "anim" and Anm.StoreSearch then Anm.StoreSearch(true) end
+    end)
     UI.Search:GetPropertyChangedSignal("Text"):Connect(function()
         ClearBtn.Visible = UI.Search.Text ~= ""
         ScheduleFilter()
@@ -2066,6 +3326,8 @@ local function BuildContent()
         PlayEmote(pick.name, pick.id)
     end)
 
+    Anm.BuildHeader(UI.HeaderRow, PADX)
+
     -- Emote grid ---------------------------------------------------
     local sz = SIZES[Settings.cardSize] or SIZES.medium
     UI.Scroll = New("ScrollingFrame", {
@@ -2080,6 +3342,8 @@ local function BuildContent()
         SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center,
     }, UI.Scroll)
     New("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 8) }, UI.Scroll)
+
+    Anm.BuildPage(Content, PADX)
 
     -- Empty state ----------------------------------------------------
     UI.Empty = New("Frame", {
@@ -2359,6 +3623,7 @@ Unload = function()
     running = false
     session += 1
     if Anim.off then SetAnimateOff(false) end   -- give the normal animations back
+    pcall(Anm.Shutdown)                          -- ...and the normal walk / idle / jump ones
     for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
     Conns = {}
     if UI.Gui then pcall(function() UI.Gui:Destroy() end) end
@@ -2713,6 +3978,7 @@ table.insert(Conns, LocalPlayer.CharacterAdded:Connect(function()
 end))
 
 SetOpen(true)
+Anm.AutoApply()
 
 session += 1
 local myToken = session
