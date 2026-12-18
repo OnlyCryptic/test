@@ -1,13 +1,14 @@
 --[[
-    Cryptic Emotes  -  Standalone R15 emote menu   (UI v2)
+    Cryptic Emotes  -  Standalone R15 emote menu   (UI v3)
     - Runs on its own (no hub, no Tab/UI, no translation system)
     - Press "," or tap the floating "Emotes" button to open / close
+    - Phone friendly: compact window, small button, small notifications
     - Sidebar: All / Favorites / Popular / Recent / Settings
     - Favorites, recents and settings are saved to local JSON files
-    - Most favorited emotes (all users) are ranked through Firebase
-    - Delta users: emotes from the Roblox catalog (game:HttpGet) load first
-    Order in the grid: 1) your favorites  2) most favorited (Firebase)
-                       3) Delta catalog   4) everything else
+    - Popular  = emotes saved by MORE than 4 people (Firebase); equal counts are shuffled
+    - All      = your favorites, then 40 random emotes other people saved, then the rest
+    - Cards are only built when they scroll into view (no lag on weak phones)
+    - Emote settings: speed, loop forever, keep playing while moving
 ]]
 
 local env = (getgenv and getgenv()) or _G
@@ -45,10 +46,30 @@ local SORTS         = { "Relevance", "MostFavorited", "BestSelling", "RecentlyCr
 local AES_MAX_PAGES = 12
 local MIN_OK        = 300
 
+-- Device: phone / tablet without a keyboard gets the compact layout
+local MOB = UIS.TouchEnabled and not UIS.KeyboardEnabled
+
 -- Window geometry (design size, the window can be resized by the user)
 local WIN_W, WIN_H = 780, 510
 local MIN_W, MIN_H = 620, 430
 local SB_W         = 188   -- sidebar width
+if MOB then
+    WIN_W, WIN_H = 560, 350
+    MIN_W, MIN_H = 480, 330
+    SB_W         = 146
+end
+local TOP_H    = MOB and 48 or 64    -- top bar height
+local HDR_H    = MOB and 40 or 46    -- section header height
+local FOOT_H   = MOB and 26 or 32    -- footer height
+local GRID_Y   = TOP_H + HDR_H + 4
+local NAV_H    = MOB and 30 or 38
+local NAV_STEP = MOB and 32 or 42
+local NAV_Y0   = MOB and 68 or 98
+
+-- Lag protection: only a few cards exist at the same time
+local PAGE       = MOB and 24 or 40     -- cards built per "page"
+local MAX_RENDER = MOB and 480 or 900   -- most cards shown for one list (use search for the rest)
+local MAX_BUILT  = MOB and 140 or 320   -- built cards kept in memory
 
 -- Card sizes (Settings > Card size)
 local SIZES = {
@@ -56,6 +77,14 @@ local SIZES = {
     medium = { w = 110, h = 134, img = 74 },
     large  = { w = 132, h = 158, img = 94 },
 }
+if MOB then
+    SIZES.small  = { w = 84,  h = 100, img = 50 }
+    SIZES.medium = { w = 96,  h = 116, img = 62 }
+    SIZES.large  = { w = 112, h = 134, img = 80 }
+end
+
+-- Settings > Window size
+local UI_MULT = { small = 0.85, normal = 1, large = 1.2 }
 
 local C = {
     BG         = Color3.fromRGB(12, 12, 20),
@@ -91,11 +120,23 @@ local TABS = {
 -- Settings (saved in CrypticSettings.json)
 ----------------------------------------------------------------
 local Settings = {
-    closeOnPlay = true,
-    showBadges  = true,
-    animations  = true,
-    cardSize    = "medium",
+    closeOnPlay   = true,
+    showBadges    = true,
+    animations    = not MOB,        -- off by default on phones (lighter)
+    notifications = true,
+    cardSize      = MOB and "small" or "medium",
+    uiScale       = "normal",
+    speed         = 1,              -- emote speed
+    loop          = false,          -- repeat emotes forever
+    keepOnMove    = false,          -- emote keeps playing while you move
+    ver           = 0,
 }
+
+local function SaveSettings()
+    pcall(function()
+        if writefile then writefile(SETTINGS_FILE, HttpService:JSONEncode(Settings)) end
+    end)
+end
 
 local function LoadSettings()
     pcall(function()
@@ -107,14 +148,15 @@ local function LoadSettings()
             local v = data[k]
             if type(v) == type(default) then Settings[k] = v end
         end
-        if not SIZES[Settings.cardSize] then Settings.cardSize = "medium" end
     end)
-end
-
-local function SaveSettings()
-    pcall(function()
-        if writefile then writefile(SETTINGS_FILE, HttpService:JSONEncode(Settings)) end
-    end)
+    if Settings.ver < 3 then            -- first run of this version: compact cards on phones
+        Settings.ver = 3
+        if MOB then Settings.cardSize = "small" end
+    end
+    if not SIZES[Settings.cardSize] then Settings.cardSize = MOB and "small" or "medium" end
+    if not UI_MULT[Settings.uiScale] then Settings.uiScale = "normal" end
+    Settings.speed = math.clamp(Settings.speed, 0.25, 3)
+    SaveSettings()
 end
 LoadSettings()
 
@@ -351,9 +393,16 @@ local insertIdx  = 0
 local currentTab = "all"
 local loading    = true
 local BaseScale  = 1
-local Pop        = { rank = {} }   -- global popularity (Firebase), filled in below
+local Pop = { rank = {}, feat = {}, tie = {} }   -- global popularity (Firebase), filled in below
 
 local nowId, nowName, nowTrack
+local stopConn                       -- Stopped connection of the current track
+local Anim = { off = false }         -- true while the Animate script is disabled (keep playing while moving)
+
+-- Lazy grid: only the first renderN cards of Shown have a visible GUI
+local Shown, Rendered = {}, {}
+local renderN, builtCount = 0, 0
+local fillToken, filling = 0, false
 
 -- All interface references live in one table (keeps the script light)
 local UI = { Nav = {} }
@@ -365,6 +414,7 @@ local statusToken, toastToken, filterToken = 0, 0, 0
 
 -- forward declarations
 local ApplyFilter, SetTab, SetOpen, UpdateNowPlaying, SetNowPlaying
+local BuildCard, PlayEmote, ToggleFav, MaybeFillMore
 local Unload
 
 ----------------------------------------------------------------
@@ -396,9 +446,13 @@ local function SetHover(text)
     RefreshStatus()
 end
 
--- kind: nil (info) / "ok" / "err" / "warn"
+local TOAST_Y0 = MOB and 20 or 62
+local TOAST_Y1 = MOB and 36 or 84
+
+-- kind: nil (info) / "ok" / "err" / "warn"   (errors always show, the rest can be turned off)
 local function ShowToast(text, secs, kind)
     if not UI.Toast or not running then return end
+    if kind ~= "err" and not Settings.notifications then return end
     toastToken += 1
     local tok = toastToken
     local col = ({ ok = C.GREEN, err = C.RED, warn = C.GOLD })[kind or ""] or C.ACCENT
@@ -407,18 +461,18 @@ local function ShowToast(text, secs, kind)
     UI.ToastDot.BackgroundColor3 = col
     UI.ToastStroke.Color = col
     UI.Toast.Visible = true
-    UI.Toast.Position = UDim2.new(0.5, 0, 1, -62)
+    UI.Toast.Position = UDim2.new(0.5, 0, 1, -TOAST_Y0)
     UI.Toast.BackgroundTransparency = 1
     UI.ToastText.TextTransparency = 1
     UI.ToastDot.BackgroundTransparency = 1
     UI.ToastStroke.Transparency = 1
 
-    Tween(UI.Toast, 0.2, { BackgroundTransparency = 0.04, Position = UDim2.new(0.5, 0, 1, -84) })
+    Tween(UI.Toast, 0.2, { BackgroundTransparency = 0.04, Position = UDim2.new(0.5, 0, 1, -TOAST_Y1) })
     Tween(UI.ToastText, 0.2, { TextTransparency = 0 })
     Tween(UI.ToastDot, 0.2, { BackgroundTransparency = 0 })
     Tween(UI.ToastStroke, 0.2, { Transparency = 0.45 })
 
-    task.delay(secs or 3, function()
+    task.delay(math.min(secs or 2, MOB and 2 or 3), function()
         if tok ~= toastToken or not running then return end
         Tween(UI.Toast, 0.22, { BackgroundTransparency = 1 })
         Tween(UI.ToastText, 0.22, { TextTransparency = 1 })
@@ -433,21 +487,23 @@ end
 ----------------------------------------------------------------
 -- Ordering + card painting
 ----------------------------------------------------------------
--- Grid order: 1) favorites 2) most favorited 3) Delta catalog 4) everything else
+-- All tab : 1) your favorites 2) the random "featured" emotes 3) Delta catalog 4) the rest
+-- Popular : most saved first (equal counts are already shuffled in Pop.rank)
 local function OrderFor(card)
-    local tab = currentTab
-    if tab == "recent" then return RecentIndex[card.id] or 9000000 end
-    if tab == "pop" then return Pop.rank[card.id] or 9000000 end
-    local fav  = Favorites[card.id]
-    local rank = Pop.rank[card.id]
-    return (fav and fav.order)
-        or (rank and (1000000 + rank))
-        or (card.tier == "delta" and (1500000 + card.idx))
-        or (2000000 + card.idx)
+    local tab, id = currentTab, card.id
+    if tab == "recent" then return RecentIndex[id] or 9000000 end
+    if tab == "pop" then return Pop.rank[id] or 9000000 end
+    local fav = Favorites[id]
+    if fav then return fav.order end
+    local feat = Pop.feat[id]
+    if feat then return 1000000 + feat end
+    if card.tier == "delta" then return 1500000 + card.idx end
+    return 2000000 + card.idx
 end
 
 -- card.hover / playing / favorite decide colors. instant = no tween
 local function Paint(card, instant)
+    if not card.btn then return end
     local fav     = Favorites[card.id] ~= nil
     local playing = (nowId ~= nil and nowId == card.id)
     local hover   = card.hover
@@ -473,12 +529,13 @@ local function Paint(card, instant)
 end
 
 local function StyleCard(card)
+    if not card.btn then return end   -- card has no GUI yet (not scrolled into view)
     local fav = Favorites[card.id]
     card.star.TextColor3 = fav and C.GOLD or C.SUB
     card.star.BackgroundTransparency = fav and 0.1 or 0.45
 
     local rank = Pop.rank[card.id]
-    local show = rank ~= nil and Settings.showBadges
+    local show = rank ~= nil and Settings.showBadges and currentTab == "pop"
     card.rankLbl.Visible = show
     if show then
         local top = rank <= 3
@@ -487,21 +544,20 @@ local function StyleCard(card)
         card.rankLbl.TextColor3 = top and C.DARK or C.GOLD
         card.rankLbl.BackgroundTransparency = top and 0.05 or 0.2
     end
-    card.btn.LayoutOrder = OrderFor(card)
     Paint(card, true)
 end
 
 local function SetCardName(card, name)
     card.name = name
     card.lname = name:lower()
-    card.nameLbl.Text = name
+    if card.nameLbl then card.nameLbl.Text = name end
 end
 
 local function ApplyCardSize()
     local sz = SIZES[Settings.cardSize] or SIZES.medium
     if UI.Grid then UI.Grid.CellSize = UDim2.fromOffset(sz.w, sz.h) end
     for _, card in pairs(Cards) do
-        card.img.Size = UDim2.fromOffset(sz.img, sz.img)
+        if card.img then card.img.Size = UDim2.fromOffset(sz.img, sz.img) end
     end
 end
 
@@ -547,39 +603,123 @@ end
 
 local EMPTY = {
     fav    = { "No favorites yet", "Tap the star on any emote to save it here.", "*" },
-    pop    = { "Nothing ranked yet", "Popular emotes show up once the community ranking loads.", "#" },
+    pop    = { "Nothing ranked yet", "Emotes saved by 5 or more people show up here.", "#" },
     recent = { "No recent emotes", "Emotes you play will show up here.", "-" },
 }
+
+-- Builds the GUI of the next n cards of Shown
+local function RenderMore(n)
+    local added = 0
+    while added < n and renderN < #Shown do
+        renderN += 1
+        local c = Shown[renderN]
+        if not c.btn then BuildCard(c) end
+        c.btn.LayoutOrder = renderN
+        StyleCard(c)
+        c.btn.Visible = true
+        Rendered[renderN] = c
+        added += 1
+    end
+end
+
+-- Hides (and frees, when there are too many) every card that is currently on the grid
+local function Unrender()
+    fillToken += 1
+    filling = false
+    for _, c in ipairs(Rendered) do
+        if c.btn then
+            c.hover = false
+            if builtCount > MAX_BUILT then
+                pcall(function() c.btn:Destroy() end)
+                c.btn, c.img, c.stroke, c.nameLbl, c.star, c.rankLbl = nil, nil, nil, nil, nil, nil
+                builtCount -= 1
+            else
+                c.btn.Visible = false
+            end
+        end
+    end
+    table.clear(Rendered)
+    renderN = 0
+    SetHover(nil)
+end
+
+-- Fills the grid a few cards per frame (never a big freeze)
+local function FillGrid(target)
+    fillToken += 1
+    local tok = fillToken
+    filling = true
+    task.spawn(function()
+        while running and tok == fillToken do
+            local limit = math.min(target, #Shown, MAX_RENDER)
+            if renderN >= limit then break end
+            RenderMore(math.min(6, limit - renderN))
+            RunService.Heartbeat:Wait()
+        end
+        if tok == fillToken then
+            filling = false
+            task.delay(0.15, function() if running then MaybeFillMore() end end)
+        end
+    end)
+end
+
+-- Called while scrolling: builds the next page when the bottom is close
+MaybeFillMore = function()
+    if not running or filling or not UI.Scroll or not UI.Window then return end
+    if not UI.Window.Visible or not UI.Scroll.Visible then return end
+    if renderN >= #Shown or renderN >= MAX_RENDER then return end
+    local s = UI.Scroll
+    if s.CanvasPosition.Y + s.AbsoluteWindowSize.Y >= s.AbsoluteCanvasSize.Y - 260 then
+        FillGrid(renderN + PAGE)
+    end
+end
+
+local function UpdateCounters()
+    if not UI.Nav.all then return end
+    local favN, popN, recN = 0, 0, 0
+    for id in pairs(Favorites) do if Cards[id] then favN += 1 end end
+    for id in pairs(Pop.rank) do if Cards[id] then popN += 1 end end
+    for _, e in ipairs(Recent) do if Cards[e.id] then recN += 1 end end
+    UI.Nav.all.count.Text    = Fmt(cardCount)
+    UI.Nav.fav.count.Text    = Fmt(favN)
+    UI.Nav.pop.count.Text    = Fmt(popN)
+    UI.Nav.recent.count.Text = Fmt(recN)
+end
 
 ApplyFilter = function()
     if not UI.Scroll or not running then return end
     local q   = UI.Search.Text:lower()
     local tab = currentTab
-    local shown, favN, popN, recN = 0, 0, 0, 0
+    local isSettings = tab == "settings"
 
-    for _, card in pairs(Cards) do
-        local id = card.id
-        if Favorites[id] then favN += 1 end
-        if Pop.rank[id] then popN += 1 end
-        if RecentIndex[id] then recN += 1 end
-
-        local ok = CardPasses(card, q, tab)
-        local btn = card.btn
-        if btn.Visible ~= ok then btn.Visible = ok end
-        if ok then
-            shown += 1
-            local o = OrderFor(card)
-            if btn.LayoutOrder ~= o then btn.LayoutOrder = o end
+    -- 1) which cards pass the filter, in display order
+    local list = {}
+    if not isSettings then
+        for _, card in pairs(Cards) do
+            if CardPasses(card, q, tab) then
+                card.key = OrderFor(card)
+                list[#list + 1] = card
+            end
         end
+        table.sort(list, function(a, b)
+            if a.key ~= b.key then return a.key < b.key end
+            return a.idx < b.idx
+        end)
     end
 
-    -- counters
-    UI.Nav.all.count.Text    = Fmt(cardCount)
-    UI.Nav.fav.count.Text    = Fmt(favN)
-    UI.Nav.pop.count.Text    = Fmt(popN)
-    UI.Nav.recent.count.Text = Fmt(recN)
+    -- 2) keep what is already on screen when the start of the list did not change
+    local same = renderN <= #list
+    if same then
+        for i = 1, renderN do
+            if list[i] ~= Rendered[i] then same = false break end
+        end
+    end
+    if not same then Unrender() end
+    Shown = list
+    if renderN < math.min(PAGE, #Shown) then FillGrid(PAGE) end
 
-    local isSettings = tab == "settings"
+    UpdateCounters()
+    local shown = #Shown
+
     UI.Title.Text = TABS[tab].title
     if q ~= "" then
         UI.Result.Text = string.format("%s %s for \"%s\"", Fmt(shown), shown == 1 and "result" or "results", UI.Search.Text)
@@ -655,6 +795,7 @@ SetOpen = function(v)
         UI.Window.Visible = true
         UI.Scale.Scale = BaseScale * 0.92
         Tween(UI.Scale, 0.22, { Scale = BaseScale }, Enum.EasingStyle.Back)
+        task.delay(0.1, function() if running then MaybeFillMore() end end)
     else
         UI.Window.Visible = false
     end
@@ -687,6 +828,33 @@ UpdateNowPlaying = function()
     if UI.OpenDot then UI.OpenDot.Visible = nowId ~= nil end
 end
 
+local function GetAnimate()
+    local char = LocalPlayer.Character
+    local a = char and char:FindFirstChild("Animate")
+    if a and a:IsA("LuaSourceContainer") then return a end
+    return nil
+end
+
+-- "Keep playing while moving": the default Animate script stops emotes when you walk,
+-- so it is switched off while the emote plays
+local function SetAnimateOff(v)
+    local a = GetAnimate()
+    if a then pcall(function() a.Disabled = v end) end
+    Anim.off = (v and a ~= nil) or false
+end
+
+-- Switch Animate off and on again: the character goes back to idle / walk
+local function RestartAnimate()
+    Anim.off = false
+    local a = GetAnimate()
+    if not a then return end
+    task.spawn(function()
+        pcall(function() a.Disabled = true end)
+        task.wait()
+        pcall(function() a.Disabled = false end)
+    end)
+end
+
 SetNowPlaying = function(id, name, track)
     if not running then return end
     local prev = nowId
@@ -694,9 +862,13 @@ SetNowPlaying = function(id, name, track)
     if prev and Cards[prev] then Paint(Cards[prev]) end
     if id and Cards[id] then Paint(Cards[id]) end
     UpdateNowPlaying()
+    if stopConn then stopConn:Disconnect(); stopConn = nil end
     if track then
-        track.Stopped:Connect(function()
-            if nowTrack == track then SetNowPlaying(nil) end
+        stopConn = track.Stopped:Connect(function()
+            if nowTrack == track then
+                SetNowPlaying(nil)
+                if Anim.off then RestartAnimate() end
+            end
         end)
     end
 end
@@ -707,14 +879,16 @@ end
 local function StopEmote()
     local char = LocalPlayer.Character
     local hum  = char and char:FindFirstChildOfClass("Humanoid")
-    if nowTrack then pcall(function() nowTrack:Stop() end) end
+    local tr   = nowTrack
+    SetNowPlaying(nil)
+    if tr then pcall(function() tr:Stop(0.1) end) end
     if hum then
         pcall(function()
-            for _, t in ipairs(hum:GetPlayingAnimationTracks()) do t:Stop() end
+            for _, t in ipairs(hum:GetPlayingAnimationTracks()) do t:Stop(0.1) end
         end)
     end
-    SetNowPlaying(nil)
-    ShowToast("Emote stopped", 1.5)
+    RestartAnimate()   -- back to the normal idle / walk animations
+    ShowToast("Emote stopped", 1.2)
 end
 
 -- returns ok, track
@@ -744,52 +918,83 @@ local function RemoveCard(id)
     if not card then return end
     Cards[id] = nil
     cardCount -= 1
+    card.removed = true
     if nowId == id then nowId = nil; nowTrack = nil; UpdateNowPlaying() end
-    pcall(function() card.btn:Destroy() end)
+    if card.btn then
+        pcall(function() card.btn:Destroy() end)
+        card.btn, card.img, card.stroke, card.nameLbl, card.star, card.rankLbl = nil, nil, nil, nil, nil, nil
+        builtCount -= 1
+    end
 end
 
-local function PlayEmote(name, id)
-    local char = LocalPlayer.Character
-    local hum  = char and char:FindFirstChildOfClass("Humanoid")
-    if not hum then return ShowToast("Character not found", 3, "err") end
-    if hum.RigType ~= Enum.HumanoidRigType.R15 then
-        return ShowToast("Emotes need an R15 avatar", 4, "err")
+-- speed / loop / keep playing while moving
+local function ApplyTrack(track)
+    if not track then return end
+    pcall(function() if Settings.loop then track.Looped = true end end)
+    pcall(function() track:AdjustSpeed(Settings.speed) end)
+    if Settings.keepOnMove then
+        pcall(function() track.Priority = Enum.AnimationPriority.Action4 end)
+        SetAnimateOff(true)
+    end
+end
+
+local playBusy = false
+
+local function DoPlay(name, id)
+    -- Animate has to be alive to start an emote
+    if Anim.off then
+        SetAnimateOff(false)
+        task.wait(0.3)
     end
 
     local ok, track = PlayEmoteRaw(name, id)
     if ok then
+        ApplyTrack(track)
         if Settings.closeOnPlay then SetOpen(false) end
         PushRecent(id, name)
         SetNowPlaying(track and id or nil, name, track)
-        ShowToast("Playing  " .. name, 1.8, "ok")
-        if currentTab == "recent" or currentTab == "all" then ApplyFilter() end
+        ShowToast("Playing  " .. name, 1.2, "ok")
+        if currentTab == "recent" then ApplyFilter() else UpdateCounters() end
         return
     end
 
     -- Playback failed: check whether the emote was really deleted
     if Settings.closeOnPlay then SetOpen(false) end
-    task.spawn(function()
-        local state = CheckAsset(id)
-        if state == "gone" then
-            if Pop.DropGone then
-                Pop.DropGone(id)
-            elseif IsFav(id) then
-                RemoveFav(id)
-                RemoveCard(id)
-            end
-            RemoveRecent(id)
-            ApplyFilter()
-            ShowToast("This emote is no longer available", 4, "warn")
-        else
-            ShowToast("Couldn't play that emote, try again", 3, "err")
+    local state = CheckAsset(id)
+    if state == "gone" then
+        if Pop.DropGone then
+            Pop.DropGone(id)
+        elseif IsFav(id) then
+            RemoveFav(id)
+            RemoveCard(id)
         end
+        RemoveRecent(id)
+        ApplyFilter()
+        ShowToast("This emote is no longer available", 2.5, "warn")
+    else
+        ShowToast("Couldn't play that emote, try again", 2.5, "err")
+    end
+end
+
+PlayEmote = function(name, id)
+    if playBusy then return end   -- ignores spam taps (nothing heavy runs twice)
+    local char = LocalPlayer.Character
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return ShowToast("Character not found", 2.5, "err") end
+    if hum.RigType ~= Enum.HumanoidRigType.R15 then
+        return ShowToast("Emotes need an R15 avatar", 3, "err")
+    end
+    playBusy = true
+    task.spawn(function()
+        pcall(DoPlay, name, id)
+        playBusy = false
     end)
 end
 
 ----------------------------------------------------------------
 -- Cards
 ----------------------------------------------------------------
-local function ToggleFav(card)
+ToggleFav = function(card)
     local nowFav = not IsFav(card.id)
     if nowFav then
         AddFav(card.id, card.name)
@@ -798,63 +1003,71 @@ local function ToggleFav(card)
     end
     if Pop.Vote then Pop.Vote(card.id, nowFav) end
     StyleCard(card)
-    if nowFav then
-        card.star.TextSize = 21
-        Tween(card.star, 0.25, { TextSize = 15 }, Enum.EasingStyle.Back)
+    if nowFav and card.star then
+        card.star.TextSize = MOB and 17 or 21
+        Tween(card.star, 0.25, { TextSize = MOB and 13 or 15 }, Enum.EasingStyle.Back)
     end
-    ApplyFilter()
+    -- the grid is only re-sorted in Favorites (so the scroll position never jumps)
+    if currentTab == "fav" then ApplyFilter() else UpdateCounters() end
 end
 
-local function MakeCard(id, name, idx, placeholder, tier)
-    local sz = SIZES[Settings.cardSize] or SIZES.medium
+-- Card data only (cheap). The GUI is built later by BuildCard, when the card is on screen.
+local function MakeCardData(id, name, idx, placeholder, tier)
     local card = {
         id = id, name = name, lname = name:lower(), idx = idx,
         placeholder = placeholder, tier = tier, hover = false,
     }
+    Cards[id] = card
+    cardCount += 1
+    return card
+end
+
+BuildCard = function(card)
+    local sz = SIZES[Settings.cardSize] or SIZES.medium
+    local id = card.id
+    local STAR = MOB and 20 or 24
 
     local btn = New("TextButton", {
         Name = ToId(id), Text = "", AutoButtonColor = false,
         BackgroundColor3 = C.CARD, BorderSizePixel = 0, Visible = false,
     })
-    Corner(btn, 12)
+    Corner(btn, MOB and 10 or 12)
     card.btn    = btn
     card.stroke = Stroke(btn, C.STROKE, 1, 0.55)
 
     card.img = New("ImageLabel", {
         BackgroundColor3 = C.THUMB, BackgroundTransparency = 0, BorderSizePixel = 0,
         Image = IconFor(id), ScaleType = Enum.ScaleType.Fit,
-        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 9),
+        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, MOB and 7 or 9),
         Size = UDim2.fromOffset(sz.img, sz.img),
     }, btn)
     Corner(card.img, 10)
 
     card.nameLbl = Label({
-        Text = name, Font = Enum.Font.GothamMedium, TextSize = 12,
+        Text = card.name, Font = Enum.Font.GothamMedium, TextSize = MOB and 11 or 12,
         TextColor3 = Color3.fromRGB(214, 214, 230),
         TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center,
         TextWrapped = true, TextTruncate = Enum.TextTruncate.AtEnd,
-        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -6),
-        Size = UDim2.new(1, -14, 0, 32),
+        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -5),
+        Size = UDim2.new(1, -10, 0, MOB and 28 or 32),
     }, btn)
 
     card.star = New("TextButton", {
-        Text = "\u{2605}", Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = C.SUB,
+        Text = "\u{2605}", Font = Enum.Font.GothamBold, TextSize = MOB and 13 or 15, TextColor3 = C.SUB,
         BackgroundColor3 = C.DARK, BackgroundTransparency = 0.45,
         BorderSizePixel = 0, AutoButtonColor = false,
-        AnchorPoint = Vector2.new(1, 0), Size = UDim2.fromOffset(24, 24),
-        Position = UDim2.new(1, -5, 0, 5),
+        AnchorPoint = Vector2.new(1, 0), Size = UDim2.fromOffset(STAR, STAR),
+        Position = UDim2.new(1, -4, 0, 4),
     }, btn)
     Corner(card.star, "full")
 
     card.rankLbl = New("TextLabel", {
-        Text = "", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.GOLD,
+        Text = "", Font = Enum.Font.GothamBold, TextSize = MOB and 10 or 11, TextColor3 = C.GOLD,
         BackgroundColor3 = C.DARK, BackgroundTransparency = 0.2,
         BorderSizePixel = 0, Visible = false,
-        Size = UDim2.fromOffset(32, 18), Position = UDim2.new(0, 5, 0, 7),
+        Size = UDim2.fromOffset(MOB and 28 or 32, MOB and 16 or 18), Position = UDim2.new(0, 4, 0, 6),
     }, btn)
     Corner(card.rankLbl, 9)
-
-    StyleCard(card)
 
     btn.MouseEnter:Connect(function()
         card.hover = true
@@ -869,12 +1082,8 @@ local function MakeCard(id, name, idx, placeholder, tier)
     btn.MouseButton1Click:Connect(function() PlayEmote(card.name, id) end)
     card.star.MouseButton1Click:Connect(function() ToggleFav(card) end)
 
-    btn.Visible = CardPasses(card, UI.Search and UI.Search.Text:lower() or "", currentTab)
-    btn.Parent  = UI.Scroll
-
-    Cards[id] = card
-    cardCount += 1
-    return card
+    btn.Parent = UI.Scroll
+    builtCount += 1
 end
 
 -- Adds an emote coming from the catalog (ignores duplicates and deleted emotes)
@@ -901,8 +1110,8 @@ local function AddEmote(id, name, tier)
     end
 
     insertIdx += 1
-    MakeCard(id, name, insertIdx, false, tier)
-    if cardCount == 1 or cardCount % 100 == 0 then ApplyFilter() end
+    MakeCardData(id, name, insertIdx, false, tier)
+    if cardCount == 1 or cardCount % 150 == 0 then ApplyFilter() end
     if cardCount % 25 == 0 then task.wait() end -- keeps the game smooth while loading
     return running
 end
@@ -914,10 +1123,9 @@ end
 ----------------------------------------------------------------
 Pop.URL           = "https://cryptic-emotes-default-rtdb.firebaseio.com"
 Pop.API_KEY       = "AIzaSyDvtmH-qeG9soLSwayhG1b-pDK4WEXVuFY"
-Pop.MIN_VOTES     = 6     -- any emote saved by 6+ people always shows
-Pop.TOP_COUNT     = 100   -- the top 100 also show...
-Pop.MIN_TOP_VOTES = 2     -- ...as long as at least 2 people saved them (use 1 to show all)
-Pop.REFRESH_SECS  = 300   -- refresh the ranking every 5 minutes
+Pop.MIN_VOTES      = 5     -- Popular tab: saved by MORE than 4 people (5 or more)
+Pop.FEATURED_COUNT = 40    -- random emotes (saved by anyone) shown first in All
+Pop.REFRESH_SECS   = 900   -- refresh the ranking every 15 minutes
 Pop.UID_FILE      = "CrypticUid.json"
 Pop.OWNER_UID     = ""    -- paste YOUR Firebase UID here to enable the admin cleanup (only you)
 
@@ -1040,22 +1248,48 @@ local function checkEmote(id)
     return "unknown"
 end
 
-local function applyRanks(picked)
+-- The 40 random emotes of the All tab: chosen once per run from every emote somebody saved
+local function pickFeatured()
+    table.clear(Pop.feat)
+    local n = 0
+    for _, id in ipairs(Pop.featCands or {}) do
+        if Pop.checked[id] ~= "bad" then
+            n += 1
+            Pop.feat[id] = n
+            if n >= Pop.FEATURED_COUNT then break end
+        end
+    end
+end
+
+-- popular = array of { id, n } already sorted (most saved first, equal counts shuffled)
+local function applyRanks(popular)
+    local touched = {}
+    for id in pairs(Pop.rank) do touched[id] = true end
+    for id in pairs(Pop.feat) do touched[id] = true end
+
     table.clear(Pop.rank)
     local n = 0
-    for _, item in ipairs(picked) do
+    for _, item in ipairs(popular) do
         if Pop.checked[item.id] ~= "bad" then
             n += 1
             Pop.rank[item.id] = n
         end
     end
-    for _, card in pairs(Cards) do StyleCard(card) end
+    pickFeatured()
+
+    for id in pairs(Pop.rank) do touched[id] = true end
+    for id in pairs(Pop.feat) do touched[id] = true end
+    for id in pairs(touched) do
+        local card = Cards[id]
+        if card then StyleCard(card) end   -- only cards that are on screen have a GUI
+    end
 end
 
 -- Roblox deleted this emote: remove it from favorites, the grid, the ranking and our own vote
 function Pop.DropGone(id)
     Pop.checked[id] = "bad"
     Pop.rank[id] = nil
+    Pop.feat[id] = nil
     if Favorites[id] then RemoveFav(id) end
     RemoveRecent(id)
     RemoveCard(id)
@@ -1063,60 +1297,95 @@ function Pop.DropGone(id)
 end
 
 local function processVotes(data, alive)
-    local list, mine = {}, {}
+    -- count the people that saved each emote (no duplicates, only real "true" votes)
+    local agg, n = {}, 0
     if type(data) == "table" then
         for emoteId, users in pairs(data) do
+            n += 1
+            if n % 150 == 0 then            -- never one long freeze, even with a big database
+                task.wait()
+                if not alive() then return end
+            end
             local id = tonumber(emoteId)
             if id and type(users) == "table" then
-                local n = 0
-                for _ in pairs(users) do n += 1 end
-                if users[Pop.auth.uid] then mine[id] = true end
-                list[#list + 1] = { id = id, n = n }
+                local e = agg[id]
+                if not e then e = { count = 0, users = {} }; agg[id] = e end
+                for uid, v in pairs(users) do
+                    if v == true and not e.users[uid] then
+                        e.users[uid] = true
+                        e.count += 1
+                    end
+                end
             end
         end
+    end
+
+    local list, mine = {}, {}
+    for id, e in pairs(agg) do
+        if Pop.auth.uid and e.users[Pop.auth.uid] then mine[id] = true end
+        if e.count > 0 then list[#list + 1] = { id = id, n = e.count } end
     end
     Pop.mine  = mine
     Pop.ready = true   -- from now on pending votes can be sent safely
     Pop.allIds = {}
     for _, item in ipairs(list) do Pop.allIds[#Pop.allIds + 1] = item.id end
 
-    table.sort(list, function(a, b)
-        if a.n ~= b.n then return a.n > b.n end
-        return a.id < b.id
-    end)
-
-    local picked = {}
-    for rank, item in ipairs(list) do
-        if item.n >= Pop.MIN_VOTES or (rank <= Pop.TOP_COUNT and item.n >= Pop.MIN_TOP_VOTES) then
-            picked[#picked + 1] = item
+    -- Popular tab: saved by 5+ people. Most saved first; same count = random order
+    local popular = {}
+    for _, item in ipairs(list) do
+        if item.n >= Pop.MIN_VOTES then
+            if not Pop.tie[item.id] then Pop.tie[item.id] = math.random() end
+            popular[#popular + 1] = item
         end
     end
+    table.sort(popular, function(a, b)
+        if a.n ~= b.n then return a.n > b.n end
+        return Pop.tie[a.id] < Pop.tie[b.id]
+    end)
 
-    applyRanks(picked)
+    -- All tab: 40 random emotes out of everything that was saved (even by 1 person), once per run
+    if not Pop.featCands or #Pop.featCands == 0 then
+        local cands = {}
+        for _, item in ipairs(list) do cands[#cands + 1] = item.id end
+        for i = #cands, 2, -1 do
+            local j = math.random(1, i)
+            cands[i], cands[j] = cands[j], cands[i]
+        end
+        Pop.featCands = cands
+    end
+
+    applyRanks(popular)
     ApplyFilter()
 
-    -- Check every popular emote against Roblox (a few per round, results are remembered):
+    -- Check the shown emotes against Roblox (a few per round, results are remembered):
     --   deleted / not an emote -> cleaned everywhere
     --   missing from this player's catalog -> added
+    local order = {}
+    local byIdx = {}
+    for id, idx in pairs(Pop.feat) do byIdx[idx] = id end
+    for _, id in ipairs(byIdx) do order[#order + 1] = id end
+    for _, item in ipairs(popular) do order[#order + 1] = item.id end
+
     local checks = 0
-    for _, item in ipairs(picked) do
+    for _, id in ipairs(order) do
         if not alive() then return end
-        local id = item.id
-        if Pop.checked[id] == nil and checks < 25 then
+        local c = Cards[id]
+        if Pop.checked[id] == nil and not (c and not c.placeholder) and checks < 40 then
             checkEmote(id)
             checks += 1
-            task.wait(0.5)
+            task.wait(0.4)
         end
         local state = Pop.checked[id]
         if state == "ok" and not Cards[id] and Pop.names[id] then
             insertIdx += 1
-            MakeCard(id, Pop.names[id], insertIdx, false)
+            MakeCardData(id, Pop.names[id], insertIdx, false)
         elseif state == "bad" then
             Pop.DropGone(id)
         end
     end
 
-    applyRanks(picked)
+    if not alive() then return end
+    applyRanks(popular)
     ApplyFilter()
 end
 
@@ -1222,8 +1491,25 @@ end
 
 
 ----------------------------------------------------------------
--- Dragging (mouse + touch), kept on screen
+-- Dragging (mouse + touch), always kept on screen
 ----------------------------------------------------------------
+local EDGE = 4
+
+-- Pushes a GUI object back inside the screen (never lets it leave)
+local function KeepOnScreen(target)
+    if not UI.Gui or not target then return end
+    local vp, size, anchor = UI.Gui.AbsoluteSize, target.AbsoluteSize, target.AnchorPoint
+    if vp.X < 50 or vp.Y < 50 or size.X < 1 or size.Y < 1 then return end   -- not laid out yet
+    local pos = target.Position
+    local ax = pos.X.Scale * vp.X + pos.X.Offset
+    local ay = pos.Y.Scale * vp.Y + pos.Y.Offset
+    local left = math.clamp(ax - anchor.X * size.X, EDGE, math.max(EDGE, vp.X - size.X - EDGE))
+    local top  = math.clamp(ay - anchor.Y * size.Y, EDGE, math.max(EDGE, vp.Y - size.Y - EDGE))
+    target.Position = UDim2.new(
+        pos.X.Scale, (left + anchor.X * size.X) - pos.X.Scale * vp.X,
+        pos.Y.Scale, (top  + anchor.Y * size.Y) - pos.Y.Scale * vp.Y)
+end
+
 local function MakeDraggable(handle, target, onClick)
     local dragging, startPos, startFramePos, moved
 
@@ -1253,18 +1539,9 @@ local function MakeDraggable(handle, target, onClick)
         if not moved and d.Magnitude < 6 then return end
         moved = true
 
-        local vp, size, anchor = UI.Gui.AbsoluteSize, target.AbsoluteSize, target.AnchorPoint
         local sp = startFramePos
-        local nx, ny = sp.X.Offset + d.X, sp.Y.Offset + d.Y
-
-        local ax = sp.X.Scale * vp.X + nx
-        local ay = sp.Y.Scale * vp.Y + ny
-        local left = math.clamp(ax - anchor.X * size.X, 60 - size.X, vp.X - 60)
-        local top  = math.clamp(ay - anchor.Y * size.Y, 0, vp.Y - 40)
-        nx = (left + anchor.X * size.X) - sp.X.Scale * vp.X
-        ny = (top  + anchor.Y * size.Y) - sp.Y.Scale * vp.Y
-
-        target.Position = UDim2.new(sp.X.Scale, nx, sp.Y.Scale, ny)
+        target.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y)
+        KeepOnScreen(target)
     end))
 end
 
@@ -1305,6 +1582,7 @@ local function MakeResizable(grip)
         UI.Window.Position = UDim2.new(
             rs.pos.X.Scale, rs.pos.X.Offset + (nw - rs.w) * rs.scale / 2,
             rs.pos.Y.Scale, rs.pos.Y.Offset + (nh - rs.h) * rs.scale / 2)
+        KeepOnScreen(UI.Window)
     end))
 end
 
@@ -1315,29 +1593,29 @@ local function NavButton(parent, key, text, pos, withCount)
     local b = New("TextButton", {
         Name = key, Text = "", AutoButtonColor = false,
         BackgroundColor3 = C.ACCENT, BackgroundTransparency = 1, BorderSizePixel = 0,
-        Position = pos, Size = UDim2.new(1, -20, 0, 38),
+        Position = pos, Size = UDim2.new(1, -20, 0, NAV_H),
     }, parent)
-    Corner(b, 10)
+    Corner(b, MOB and 8 or 10)
 
     local bar = New("Frame", {
         AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, -2, 0.5, 0),
-        Size = UDim2.fromOffset(4, 18), BackgroundColor3 = C.ACCENT,
+        Size = UDim2.fromOffset(4, MOB and 14 or 18), BackgroundColor3 = C.ACCENT,
         BackgroundTransparency = 1, BorderSizePixel = 0,
     }, b)
     Corner(bar, "full")
 
     local lbl = Label({
-        Text = text, Font = Enum.Font.GothamMedium, TextSize = 14, TextColor3 = C.SUB,
-        Position = UDim2.new(0, 16, 0, 0), Size = UDim2.new(1, -70, 1, 0),
+        Text = text, Font = Enum.Font.GothamMedium, TextSize = MOB and 13 or 14, TextColor3 = C.SUB,
+        Position = UDim2.new(0, MOB and 12 or 16, 0, 0), Size = UDim2.new(1, -(MOB and 52 or 70), 1, 0),
     }, b)
 
     local cnt
     if withCount then
         cnt = Label({
-            Text = "0", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.MUTED,
+            Text = "0", Font = Enum.Font.GothamBold, TextSize = MOB and 10 or 11, TextColor3 = C.MUTED,
             TextXAlignment = Enum.TextXAlignment.Right,
-            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
-            Size = UDim2.fromOffset(46, 16),
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0),
+            Size = UDim2.fromOffset(44, 16),
         }, b)
     end
 
@@ -1353,6 +1631,8 @@ local function NavButton(parent, key, text, pos, withCount)
 end
 
 local function BuildSidebar()
+    local NPH = MOB and 84 or 104   -- now playing card height
+
     local Sidebar = New("Frame", {
         Name = "Sidebar", Size = UDim2.new(0, SB_W, 1, 0),
         BackgroundColor3 = C.SIDEBAR, BorderSizePixel = 0,
@@ -1369,62 +1649,66 @@ local function BuildSidebar()
     MakeDraggable(Sidebar, UI.Window)
 
     -- Brand
+    local LS = MOB and 32 or 38
+    local tx = MOB and 52 or 64
     local Logo = New("Frame", {
-        Position = UDim2.new(0, 16, 0, 16), Size = UDim2.fromOffset(38, 38),
+        Position = UDim2.new(0, MOB and 12 or 16, 0, MOB and 10 or 16), Size = UDim2.fromOffset(LS, LS),
         BackgroundColor3 = C.TEXT, BorderSizePixel = 0,
     }, Sidebar)
-    Corner(Logo, 11)
+    Corner(Logo, MOB and 9 or 11)
     Gradient(Logo, C.ACCENT, C.ACCENT2, 45)
     Label({
-        Text = "C", Font = Enum.Font.GothamBold, TextSize = 22,
+        Text = "C", Font = Enum.Font.GothamBold, TextSize = MOB and 18 or 22,
         TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1),
     }, Logo)
     Label({
-        Text = "Cryptic", Font = Enum.Font.GothamBold, TextSize = 18,
-        Position = UDim2.new(0, 64, 0, 15), Size = UDim2.new(1, -72, 0, 22),
+        Text = "Cryptic", Font = Enum.Font.GothamBold, TextSize = MOB and 15 or 18,
+        Position = UDim2.new(0, tx, 0, MOB and 9 or 15), Size = UDim2.new(1, -(tx + 8), 0, 22),
     }, Sidebar)
     Label({
-        Text = "EMOTES", Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = C.SUB,
-        Position = UDim2.new(0, 64, 0, 36), Size = UDim2.new(1, -72, 0, 14),
+        Text = "EMOTES", Font = Enum.Font.GothamMedium, TextSize = MOB and 10 or 11, TextColor3 = C.SUB,
+        Position = UDim2.new(0, tx, 0, MOB and 28 or 36), Size = UDim2.new(1, -(tx + 8), 0, 14),
     }, Sidebar)
 
     -- Navigation
     Label({
         Text = "BROWSE", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.MUTED,
-        Position = UDim2.new(0, 20, 0, 78), Size = UDim2.new(1, -40, 0, 14),
+        Position = UDim2.new(0, 20, 0, MOB and 50 or 78), Size = UDim2.new(1, -40, 0, 14),
     }, Sidebar)
-    NavButton(Sidebar, "all",    "All",       UDim2.new(0, 10, 0, 98),  true)
-    NavButton(Sidebar, "fav",    "Favorites", UDim2.new(0, 10, 0, 140), true)
-    NavButton(Sidebar, "pop",    "Popular",   UDim2.new(0, 10, 0, 182), true)
-    NavButton(Sidebar, "recent", "Recent",    UDim2.new(0, 10, 0, 224), true)
-    NavButton(Sidebar, "settings", "Settings", UDim2.new(0, 10, 1, -164), false)
+    NavButton(Sidebar, "all",      "All",       UDim2.new(0, 10, 0, NAV_Y0),                 true)
+    NavButton(Sidebar, "fav",      "Favorites", UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP),      true)
+    NavButton(Sidebar, "pop",      "Popular",   UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP * 2),  true)
+    NavButton(Sidebar, "recent",   "Recent",    UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP * 3),  true)
+    NavButton(Sidebar, "settings", "Settings",  UDim2.new(0, 10, 1, -(NPH + 12 + NAV_H + 8)), false)
 
     -- Now playing card
     local NPc = New("Frame", {
-        Name = "NowPlaying", Position = UDim2.new(0, 10, 1, -116), Size = UDim2.new(1, -20, 0, 104),
+        Name = "NowPlaying", Position = UDim2.new(0, 10, 1, -(NPH + 12)), Size = UDim2.new(1, -20, 0, NPH),
         BackgroundColor3 = C.PANEL, BorderSizePixel = 0,
     }, Sidebar)
-    Corner(NPc, 12)
+    Corner(NPc, MOB and 10 or 12)
     Stroke(NPc, C.STROKE, 1, 0.5)
 
+    local TS = MOB and 30 or 40
+    local nx = MOB and 46 or 60
     local thumb = New("ImageLabel", {
-        Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(40, 40),
+        Position = UDim2.fromOffset(MOB and 8 or 10, MOB and 8 or 10), Size = UDim2.fromOffset(TS, TS),
         BackgroundColor3 = C.THUMB, BorderSizePixel = 0, Image = "", ScaleType = Enum.ScaleType.Fit,
     }, NPc)
     Corner(thumb, 9)
     local state = Label({
-        Text = "IDLE", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.MUTED,
-        Position = UDim2.new(0, 60, 0, 12), Size = UDim2.new(1, -68, 0, 12),
+        Text = "IDLE", Font = Enum.Font.GothamBold, TextSize = MOB and 9 or 10, TextColor3 = C.MUTED,
+        Position = UDim2.new(0, nx, 0, MOB and 8 or 12), Size = UDim2.new(1, -(nx + 8), 0, 12),
     }, NPc)
     local name = Label({
-        Text = "Nothing playing", Font = Enum.Font.GothamBold, TextSize = 13,
+        Text = "Nothing playing", Font = Enum.Font.GothamBold, TextSize = MOB and 12 or 13,
         TextTruncate = Enum.TextTruncate.AtEnd,
-        Position = UDim2.new(0, 60, 0, 26), Size = UDim2.new(1, -68, 0, 18),
+        Position = UDim2.new(0, nx, 0, MOB and 21 or 26), Size = UDim2.new(1, -(nx + 8), 0, 18),
     }, NPc)
     local stop = New("TextButton", {
-        Text = "Stop", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.SUB,
+        Text = "Stop", Font = Enum.Font.GothamBold, TextSize = MOB and 12 or 13, TextColor3 = C.SUB,
         BackgroundColor3 = C.CARD, BorderSizePixel = 0, AutoButtonColor = false,
-        Position = UDim2.new(0, 10, 1, -42), Size = UDim2.new(1, -20, 0, 32),
+        Position = UDim2.new(0, 8, 1, MOB and -34 or -42), Size = UDim2.new(1, -16, 0, MOB and 26 or 32),
     }, NPc)
     Corner(stop, 9)
     stop.MouseEnter:Connect(function()
@@ -1441,40 +1725,42 @@ end
 -- Interface: settings page
 ----------------------------------------------------------------
 local function BuildSettings(Content)
+    local ROW_H = MOB and 54 or 62
     local Page = New("ScrollingFrame", {
-        Name = "SettingsPage", Position = UDim2.new(0, 16, 0, 68), Size = UDim2.new(1, -32, 1, -106),
+        Name = "SettingsPage", Position = UDim2.new(0, MOB and 12 or 16, 0, TOP_H + 4),
+        Size = UDim2.new(1, -(MOB and 24 or 32), 1, -(TOP_H + 4 + FOOT_H + 6)),
         BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false,
         CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
         ScrollBarThickness = 3, ScrollBarImageColor3 = C.ACCENT,
     }, Content)
     UI.SettingsPage = Page
-    New("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, Page)
+    New("UIListLayout", { Padding = UDim.new(0, MOB and 6 or 8), SortOrder = Enum.SortOrder.LayoutOrder }, Page)
     New("UIPadding", { PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 10) }, Page)
 
     local function Section(order, text)
         Label({
             LayoutOrder = order, Text = text, Font = Enum.Font.GothamBold, TextSize = 10,
-            TextColor3 = C.MUTED, Size = UDim2.new(1, 0, 0, 22),
+            TextColor3 = C.MUTED, Size = UDim2.new(1, 0, 0, MOB and 18 or 22),
             TextYAlignment = Enum.TextYAlignment.Bottom,
         }, Page)
     end
 
     local function Row(order, title, sub, textWidth)
         local row = New("Frame", {
-            LayoutOrder = order, Size = UDim2.new(1, 0, 0, 62),
+            LayoutOrder = order, Size = UDim2.new(1, 0, 0, ROW_H),
             BackgroundColor3 = C.PANEL, BorderSizePixel = 0,
         }, Page)
-        Corner(row, 12)
+        Corner(row, MOB and 10 or 12)
         Stroke(row, C.STROKE, 1, 0.55)
         Label({
-            Text = title, Font = Enum.Font.GothamBold, TextSize = 14,
+            Text = title, Font = Enum.Font.GothamBold, TextSize = MOB and 13 or 14,
             TextTruncate = Enum.TextTruncate.AtEnd,
-            Position = UDim2.new(0, 16, 0, 11), Size = UDim2.new(1, -textWidth, 0, 18),
+            Position = UDim2.new(0, 14, 0, MOB and 8 or 11), Size = UDim2.new(1, -textWidth, 0, 18),
         }, row)
         Label({
-            Text = sub, TextSize = 12, TextColor3 = C.SUB,
+            Text = sub, TextSize = MOB and 11 or 12, TextColor3 = C.SUB,
             TextTruncate = Enum.TextTruncate.AtEnd,
-            Position = UDim2.new(0, 16, 0, 32), Size = UDim2.new(1, -textWidth, 0, 16),
+            Position = UDim2.new(0, 14, 0, MOB and 28 or 32), Size = UDim2.new(1, -textWidth, 0, 16),
         }, row)
         return row
     end
@@ -1482,7 +1768,7 @@ local function BuildSettings(Content)
     local function Toggle(row, key, onChange)
         local t = New("TextButton", {
             Text = "", AutoButtonColor = false, BorderSizePixel = 0,
-            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -16, 0.5, 0),
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
             Size = UDim2.fromOffset(46, 26), BackgroundColor3 = C.CARD,
         }, row)
         Corner(t, "full")
@@ -1515,8 +1801,8 @@ local function BuildSettings(Content)
 
     local function Segmented(row, options, current, onPick)
         local wrap = New("Frame", {
-            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -16, 0.5, 0),
-            Size = UDim2.fromOffset(190, 32), BackgroundColor3 = C.CARD, BorderSizePixel = 0,
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+            Size = UDim2.fromOffset(MOB and 180 or 190, MOB and 30 or 32), BackgroundColor3 = C.CARD, BorderSizePixel = 0,
         }, row)
         Corner(wrap, 9)
         Stroke(wrap, C.STROKE, 1, 0.35)
@@ -1541,7 +1827,7 @@ local function BuildSettings(Content)
             local b = New("TextButton", {
                 LayoutOrder = i, Text = opt[2], Font = Enum.Font.GothamBold, TextSize = 12,
                 TextColor3 = C.SUB, BackgroundColor3 = C.ACCENT, BackgroundTransparency = 1,
-                BorderSizePixel = 0, AutoButtonColor = false, Size = UDim2.fromOffset(60, 26),
+                BorderSizePixel = 0, AutoButtonColor = false, Size = UDim2.fromOffset(MOB and 56 or 60, MOB and 24 or 26),
             }, wrap)
             Corner(b, 7)
             buttons[opt[1]] = b
@@ -1557,13 +1843,47 @@ local function BuildSettings(Content)
         end
     end
 
+    -- [-]  1x  [+]
+    local function Stepper(row, key, minV, maxV, step, fmt, onChange)
+        local wrap = New("Frame", {
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+            Size = UDim2.fromOffset(MOB and 132 or 150, 30), BackgroundColor3 = C.CARD, BorderSizePixel = 0,
+        }, row)
+        Corner(wrap, 9)
+        Stroke(wrap, C.STROKE, 1, 0.35)
+        local minus = New("TextButton", {
+            Text = "-", Font = Enum.Font.GothamBold, TextSize = 20, TextColor3 = C.TEXT,
+            BackgroundTransparency = 1, AutoButtonColor = false,
+            Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(38, 30),
+        }, wrap)
+        local plus = New("TextButton", {
+            Text = "+", Font = Enum.Font.GothamBold, TextSize = 20, TextColor3 = C.TEXT,
+            BackgroundTransparency = 1, AutoButtonColor = false,
+            Position = UDim2.new(1, -38, 0, 0), Size = UDim2.fromOffset(38, 30),
+        }, wrap)
+        local val = Label({
+            Text = fmt(Settings[key]), Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.ACCENT2,
+            TextXAlignment = Enum.TextXAlignment.Center,
+            Position = UDim2.fromOffset(38, 0), Size = UDim2.new(1, -76, 1, 0),
+        }, wrap)
+        local function set(v)
+            v = math.clamp(math.floor(v / step + 0.5) * step, minV, maxV)
+            Settings[key] = v
+            val.Text = fmt(v)
+            SaveSettings()
+            if onChange then onChange(v) end
+        end
+        minus.MouseButton1Click:Connect(function() set(Settings[key] - step) end)
+        plus.MouseButton1Click:Connect(function() set(Settings[key] + step) end)
+    end
+
     local function Action(row, text, danger, onClick)
         local base = danger and C.RED or C.CARD
         local b = New("TextButton", {
             Text = text, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.TEXT,
             BackgroundColor3 = base, BorderSizePixel = 0, AutoButtonColor = false,
-            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -16, 0.5, 0),
-            Size = UDim2.fromOffset(92, 32),
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+            Size = UDim2.fromOffset(88, 30),
         }, row)
         Corner(b, 9)
         if not danger then Stroke(b, C.STROKE, 1, 0.35) end
@@ -1573,32 +1893,52 @@ local function BuildSettings(Content)
 
     Section(1, "INTERFACE")
     Toggle(Row(2, "Close after playing", "Hide the window when an emote starts", 110), "closeOnPlay")
-    Toggle(Row(3, "Popularity badges", "Show #rank on trending emotes", 110), "showBadges", function()
-        for _, card in pairs(Cards) do StyleCard(card) end
+    Toggle(Row(3, "Popularity badges", "Show #rank in the Popular tab", 110), "showBadges", function()
+        for _, c in ipairs(Rendered) do StyleCard(c) end
     end)
     Toggle(Row(4, "Animations", "Smooth hover and window effects", 110), "animations")
-    Segmented(Row(5, "Card size", "How big the emote cards are", 230), {
+    Toggle(Row(5, "Notifications", "Small messages (errors always show)", 110), "notifications")
+    Segmented(Row(6, "Card size", "How big the emote cards are", 230), {
         { "small", "Small" }, { "medium", "Medium" }, { "large", "Large" },
     }, Settings.cardSize, function(v)
         Settings.cardSize = v
         SaveSettings()
         ApplyCardSize()
     end)
+    Segmented(Row(7, "Window size", "Size of the whole menu", 230), {
+        { "small", "Small" }, { "normal", "Normal" }, { "large", "Large" },
+    }, Settings.uiScale, function(v)
+        Settings.uiScale = v
+        SaveSettings()
+        if UI.UpdateScale then UI.UpdateScale() end
+    end)
 
-    Section(6, "DATA")
-    Action(Row(7, "Recent history", "Forget the emotes you played", 130), "Clear", false, function()
+    Section(8, "EMOTE")
+    Stepper(Row(9, "Speed", "How fast the emote plays", 190), "speed", 0.25, 3, 0.25,
+        function(v) return string.format("%gx", v) end,
+        function(v)
+            if nowTrack then pcall(function() nowTrack:AdjustSpeed(v) end) end
+        end)
+    Toggle(Row(10, "Loop forever", "Repeat the emote until you stop it", 110), "loop", function(v)
+        if v and nowTrack then pcall(function() nowTrack.Looped = true end) end
+    end)
+    Toggle(Row(11, "Keep playing while moving", "Emote does not stop when you walk or jump", 110), "keepOnMove")
+
+    Section(12, "DATA")
+    Action(Row(13, "Recent history", "Forget the emotes you played", 130), "Clear", false, function()
         table.clear(Recent)
         RebuildRecentIndex()
         SaveRecent()
         ApplyFilter()
-        ShowToast("Recent history cleared", 2, "ok")
+        ShowToast("Recent history cleared", 1.5, "ok")
     end)
-    Action(Row(8, "Unload script", "Remove the menu until you run it again", 130), "Unload", true, function()
+    Action(Row(14, "Unload script", "Remove the menu until you run it again", 130), "Unload", true, function()
         Unload()
     end)
 
     Label({
-        LayoutOrder = 9, Text = "Cryptic Emotes  |  UI v2  |  Press \",\" anywhere to toggle the menu",
+        LayoutOrder = 15,
+        Text = MOB and "Cryptic Emotes  |  UI v3" or "Cryptic Emotes  |  UI v3  |  Press \",\" anywhere to toggle the menu",
         TextSize = 11, TextColor3 = C.MUTED, Size = UDim2.new(1, 0, 0, 26),
         TextXAlignment = Enum.TextXAlignment.Center,
     }, Page)
@@ -1613,26 +1953,29 @@ local function BuildContent()
         BackgroundTransparency = 1,
     }, UI.Window)
 
+    local PADX = MOB and 12 or 16
+
     -- Top bar ------------------------------------------------------
-    local TopBar = New("Frame", { Size = UDim2.new(1, 0, 0, 64), BackgroundTransparency = 1 }, Content)
+    local TopBar = New("Frame", { Size = UDim2.new(1, 0, 0, TOP_H), BackgroundTransparency = 1 }, Content)
     MakeDraggable(TopBar, UI.Window)
 
+    local SH = MOB and 32 or 38
     UI.SearchWrap = New("Frame", {
-        Position = UDim2.new(0, 16, 0, 13), Size = UDim2.new(1, -74, 0, 38),
+        Position = UDim2.new(0, PADX, 0, (TOP_H - SH) / 2), Size = UDim2.new(1, -(MOB and 62 or 74), 0, SH),
         BackgroundColor3 = C.PANEL, BorderSizePixel = 0,
     }, TopBar)
-    Corner(UI.SearchWrap, 11)
+    Corner(UI.SearchWrap, MOB and 9 or 11)
     local SearchStroke = Stroke(UI.SearchWrap, C.STROKE, 1, 0.3)
 
     -- magnifier icon (drawn with frames, no image assets needed)
     local ring = New("Frame", {
-        Position = UDim2.fromOffset(14, 10), Size = UDim2.fromOffset(13, 13),
+        Position = UDim2.fromOffset(MOB and 11 or 14, MOB and 9 or 10), Size = UDim2.fromOffset(MOB and 12 or 13, MOB and 12 or 13),
         BackgroundTransparency = 1, BorderSizePixel = 0,
     }, UI.SearchWrap)
     Corner(ring, "full")
     local ringStroke = Stroke(ring, C.SUB, 2, 0)
     local handle = New("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(27, 23),
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(MOB and 23 or 27, MOB and 21 or 23),
         Size = UDim2.fromOffset(2, 6), BackgroundColor3 = C.SUB, BorderSizePixel = 0, Rotation = -45,
     }, UI.SearchWrap)
     Corner(handle, "full")
@@ -1640,14 +1983,14 @@ local function BuildContent()
     UI.Search = New("TextBox", {
         BackgroundTransparency = 1, Text = "", PlaceholderText = "Search emotes...",
         PlaceholderColor3 = C.MUTED, TextColor3 = C.TEXT, ClearTextOnFocus = false,
-        Font = Enum.Font.Gotham, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Left,
-        Position = UDim2.new(0, 42, 0, 0), Size = UDim2.new(1, -80, 1, 0),
+        Font = Enum.Font.Gotham, TextSize = MOB and 13 or 15, TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.new(0, MOB and 36 or 42, 0, 0), Size = UDim2.new(1, -(MOB and 66 or 80), 1, 0),
     }, UI.SearchWrap)
 
     local ClearBtn = New("TextButton", {
         Text = "\u{00D7}", Font = Enum.Font.GothamBold, TextSize = 22, TextColor3 = C.SUB,
         BackgroundTransparency = 1, AutoButtonColor = false, Visible = false,
-        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -6, 0.5, 0),
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -4, 0.5, 0),
         Size = UDim2.fromOffset(28, 28),
     }, UI.SearchWrap)
     ClearBtn.MouseEnter:Connect(function() Tween(ClearBtn, 0.1, { TextColor3 = C.TEXT }) end)
@@ -1670,15 +2013,16 @@ local function BuildContent()
     end)
 
     UI.SettingsTitle = Label({
-        Text = "Settings", Font = Enum.Font.GothamBold, TextSize = 22, Visible = false,
-        Position = UDim2.new(0, 16, 0, 0), Size = UDim2.new(1, -80, 1, 0),
+        Text = "Settings", Font = Enum.Font.GothamBold, TextSize = MOB and 18 or 22, Visible = false,
+        Position = UDim2.new(0, PADX, 0, 0), Size = UDim2.new(1, -80, 1, 0),
     }, TopBar)
 
+    local CBS = MOB and 30 or 34
     local CloseBtn = New("TextButton", {
         Text = "\u{00D7}", Font = Enum.Font.GothamBold, TextSize = 24, TextColor3 = C.SUB,
         BackgroundColor3 = C.PANEL, BorderSizePixel = 0, AutoButtonColor = false,
-        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 15),
-        Size = UDim2.fromOffset(34, 34),
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -PADX, 0, (TOP_H - CBS) / 2),
+        Size = UDim2.fromOffset(CBS, CBS),
     }, TopBar)
     Corner(CloseBtn, 10)
     CloseBtn.MouseEnter:Connect(function()
@@ -1691,88 +2035,85 @@ local function BuildContent()
 
     -- Section header (title, result count, random) ------------------
     UI.HeaderRow = New("Frame", {
-        Position = UDim2.new(0, 0, 0, 64), Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1,
+        Position = UDim2.new(0, 0, 0, TOP_H), Size = UDim2.new(1, 0, 0, HDR_H), BackgroundTransparency = 1,
     }, Content)
     UI.Title = Label({
-        Text = "All Emotes", Font = Enum.Font.GothamBold, TextSize = 18,
-        Position = UDim2.new(0, 18, 0, 3), Size = UDim2.new(1, -150, 0, 24),
+        Text = "All Emotes", Font = Enum.Font.GothamBold, TextSize = MOB and 15 or 18,
+        Position = UDim2.new(0, MOB and 14 or 18, 0, MOB and 1 or 3), Size = UDim2.new(1, -150, 0, 22),
     }, UI.HeaderRow)
     UI.Result = Label({
-        Text = "0 emotes", TextSize = 12, TextColor3 = C.SUB,
+        Text = "0 emotes", TextSize = MOB and 11 or 12, TextColor3 = C.SUB,
         TextTruncate = Enum.TextTruncate.AtEnd,
-        Position = UDim2.new(0, 18, 0, 27), Size = UDim2.new(1, -150, 0, 16),
+        Position = UDim2.new(0, MOB and 14 or 18, 0, MOB and 22 or 27), Size = UDim2.new(1, -150, 0, 14),
     }, UI.HeaderRow)
 
     UI.RandomBtn = New("TextButton", {
         Text = "", AutoButtonColor = false, BackgroundColor3 = C.TEXT, BorderSizePixel = 0,
-        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 5),
-        Size = UDim2.fromOffset(110, 34),
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -PADX, 0, MOB and 5 or 5),
+        Size = UDim2.fromOffset(MOB and 78 or 110, MOB and 28 or 34),
     }, UI.HeaderRow)
     Corner(UI.RandomBtn, 10)
     Gradient(UI.RandomBtn, C.ACCENT, C.ACCENT2, 30)
     Label({
-        Text = "Random", Font = Enum.Font.GothamBold, TextSize = 14,
+        Text = "Random", Font = Enum.Font.GothamBold, TextSize = MOB and 12 or 14,
         TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1),
     }, UI.RandomBtn)
     UI.RandomBtn.MouseEnter:Connect(function() Tween(UI.RandomBtn, 0.12, { BackgroundTransparency = 0.18 }) end)
     UI.RandomBtn.MouseLeave:Connect(function() Tween(UI.RandomBtn, 0.12, { BackgroundTransparency = 0 }) end)
     UI.RandomBtn.MouseButton1Click:Connect(function()
-        local pool = {}
-        for _, card in pairs(Cards) do
-            if card.btn.Visible then pool[#pool + 1] = card end
-        end
-        if #pool == 0 then return end
-        local pick = pool[math.random(1, #pool)]
+        if #Shown == 0 then return end
+        local pick = Shown[math.random(1, #Shown)]
         PlayEmote(pick.name, pick.id)
     end)
 
     -- Emote grid ---------------------------------------------------
     local sz = SIZES[Settings.cardSize] or SIZES.medium
     UI.Scroll = New("ScrollingFrame", {
-        Name = "Grid", Position = UDim2.new(0, 16, 0, 114), Size = UDim2.new(1, -32, 1, -148),
+        Name = "Grid", Position = UDim2.new(0, PADX, 0, GRID_Y), Size = UDim2.new(1, -PADX * 2, 1, -(GRID_Y + FOOT_H + 2)),
         BackgroundTransparency = 1, BorderSizePixel = 0,
         CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
         ScrollingDirection = Enum.ScrollingDirection.Y,
         ScrollBarThickness = 4, ScrollBarImageColor3 = C.ACCENT, ScrollBarImageTransparency = 0.15,
     }, Content)
     UI.Grid = New("UIGridLayout", {
-        CellSize = UDim2.fromOffset(sz.w, sz.h), CellPadding = UDim2.fromOffset(9, 9),
+        CellSize = UDim2.fromOffset(sz.w, sz.h), CellPadding = UDim2.fromOffset(MOB and 8 or 9, MOB and 8 or 9),
         SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center,
     }, UI.Scroll)
     New("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 8) }, UI.Scroll)
 
     -- Empty state ----------------------------------------------------
     UI.Empty = New("Frame", {
-        Position = UDim2.new(0, 16, 0, 114), Size = UDim2.new(1, -32, 1, -148),
+        Position = UDim2.new(0, PADX, 0, GRID_Y), Size = UDim2.new(1, -PADX * 2, 1, -(GRID_Y + FOOT_H + 2)),
         BackgroundTransparency = 1, Visible = false,
     }, Content)
     New("UIListLayout", {
-        FillDirection = Enum.FillDirection.Vertical, Padding = UDim.new(0, 8),
+        FillDirection = Enum.FillDirection.Vertical, Padding = UDim.new(0, MOB and 5 or 8),
         HorizontalAlignment = Enum.HorizontalAlignment.Center,
         VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
     }, UI.Empty)
+    local IS = MOB and 48 or 68
     local Icon = New("Frame", {
-        LayoutOrder = 1, Size = UDim2.fromOffset(68, 68), BackgroundColor3 = C.PANEL, BorderSizePixel = 0,
+        LayoutOrder = 1, Size = UDim2.fromOffset(IS, IS), BackgroundColor3 = C.PANEL, BorderSizePixel = 0,
     }, UI.Empty)
     Corner(Icon, "full")
     Stroke(Icon, C.STROKE, 1.5, 0.3)
     UI.EmptyGlyph = Label({
-        Font = Enum.Font.GothamBold, TextSize = 26, TextColor3 = C.SUB,
+        Font = Enum.Font.GothamBold, TextSize = MOB and 20 or 26, TextColor3 = C.SUB,
         TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1),
     }, Icon)
     UI.EmptyTitle = Label({
-        LayoutOrder = 2, Font = Enum.Font.GothamBold, TextSize = 18,
-        TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.new(1, 0, 0, 24),
+        LayoutOrder = 2, Font = Enum.Font.GothamBold, TextSize = MOB and 15 or 18,
+        TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.new(1, 0, 0, 22),
     }, UI.Empty)
     UI.EmptySub = Label({
-        LayoutOrder = 3, TextSize = 13, TextColor3 = C.SUB, TextWrapped = true,
-        TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.new(0, 330, 0, 36),
+        LayoutOrder = 3, TextSize = MOB and 12 or 13, TextColor3 = C.SUB, TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.new(0, MOB and 260 or 330, 0, 34),
         TextYAlignment = Enum.TextYAlignment.Top,
     }, UI.Empty)
     UI.EmptyBtn = New("TextButton", {
         LayoutOrder = 4, Text = "Browse emotes", Font = Enum.Font.GothamBold, TextSize = 13,
         TextColor3 = C.TEXT, BackgroundColor3 = C.ACCENT, BorderSizePixel = 0,
-        AutoButtonColor = false, Size = UDim2.fromOffset(150, 36), Visible = false,
+        AutoButtonColor = false, Size = UDim2.fromOffset(MOB and 130 or 150, MOB and 30 or 36), Visible = false,
     }, UI.Empty)
     Corner(UI.EmptyBtn, 10)
     HoverTint(UI.EmptyBtn, C.ACCENT, Color3.fromRGB(146, 118, 255))
@@ -1780,21 +2121,21 @@ local function BuildContent()
 
     -- Footer ---------------------------------------------------------
     local Footer = New("Frame", {
-        Position = UDim2.new(0, 0, 1, -32), Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1,
+        Position = UDim2.new(0, 0, 1, -FOOT_H), Size = UDim2.new(1, 0, 0, FOOT_H), BackgroundTransparency = 1,
     }, Content)
     New("Frame", {
-        Position = UDim2.new(0, 16, 0, 0), Size = UDim2.new(1, -32, 0, 1),
+        Position = UDim2.new(0, PADX, 0, 0), Size = UDim2.new(1, -PADX * 2, 0, 1),
         BackgroundColor3 = C.STROKE, BackgroundTransparency = 0.55, BorderSizePixel = 0,
     }, Footer)
 
     UI.StatusDot = New("Frame", {
-        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 18, 0.5, 1),
+        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, PADX + 2, 0.5, 1),
         Size = UDim2.fromOffset(8, 8), BackgroundColor3 = C.GREEN, BorderSizePixel = 0, Visible = false,
     }, Footer)
     Corner(UI.StatusDot, "full")
 
     UI.Spinner = New("Frame", {
-        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 16, 0.5, 1),
+        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, PADX, 0.5, 1),
         Size = UDim2.fromOffset(12, 12), BackgroundTransparency = 1, BorderSizePixel = 0,
     }, Footer)
     Corner(UI.Spinner, "full")
@@ -1809,36 +2150,39 @@ local function BuildContent()
     }, SpinStroke)
 
     UI.Status = Label({
-        Text = defaultStatus, TextSize = 12, TextColor3 = C.SUB,
+        Text = defaultStatus, TextSize = MOB and 11 or 12, TextColor3 = C.SUB,
         TextTruncate = Enum.TextTruncate.AtEnd,
-        Position = UDim2.new(0, 38, 0, 1), Size = UDim2.new(0.55, -38, 1, 0),
+        Position = UDim2.new(0, PADX + 22, 0, 1),
+        Size = MOB and UDim2.new(1, -(PADX * 2 + 22), 1, 0) or UDim2.new(0.55, -38, 1, 0),
     }, Footer)
 
-    local Hint = New("Frame", {
-        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -34, 0.5, 1),
-        Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
-    }, Footer)
-    New("UIListLayout", {
-        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
-        VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
-    }, Hint)
-    Label({
-        LayoutOrder = 1, Text = "Press", TextSize = 12, TextColor3 = C.MUTED,
-        AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0),
-    }, Hint)
-    local Key = New("Frame", {
-        LayoutOrder = 2, Size = UDim2.fromOffset(20, 20), BackgroundColor3 = C.PANEL, BorderSizePixel = 0,
-    }, Hint)
-    Corner(Key, 6)
-    Stroke(Key, C.STROKE, 1, 0.1)
-    Label({
-        Text = ",", Font = Enum.Font.GothamBold, TextSize = 13,
-        TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1),
-    }, Key)
-    Label({
-        LayoutOrder = 3, Text = "to open / close", TextSize = 12, TextColor3 = C.MUTED,
-        AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0),
-    }, Hint)
+    if not MOB then   -- the keyboard hint is useless on a phone
+        local Hint = New("Frame", {
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -34, 0.5, 1),
+            Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
+        }, Footer)
+        New("UIListLayout", {
+            FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+            VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
+        }, Hint)
+        Label({
+            LayoutOrder = 1, Text = "Press", TextSize = 12, TextColor3 = C.MUTED,
+            AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0),
+        }, Hint)
+        local Key = New("Frame", {
+            LayoutOrder = 2, Size = UDim2.fromOffset(20, 20), BackgroundColor3 = C.PANEL, BorderSizePixel = 0,
+        }, Hint)
+        Corner(Key, 6)
+        Stroke(Key, C.STROKE, 1, 0.1)
+        Label({
+            Text = ",", Font = Enum.Font.GothamBold, TextSize = 13,
+            TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1),
+        }, Key)
+        Label({
+            LayoutOrder = 3, Text = "to open / close", TextSize = 12, TextColor3 = C.MUTED,
+            AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0),
+        }, Hint)
+    end
 
     BuildSettings(Content)
 end
@@ -1850,27 +2194,28 @@ local function BuildFloating()
     UI.OpenBtn = New("TextButton", {
         Name = "OpenButton", Text = "", AutoButtonColor = false,
         BackgroundColor3 = C.PANEL, BorderSizePixel = 0,
-        Position = UDim2.new(0, 14, 0.3, 0), Size = UDim2.fromOffset(110, 40),
+        Position = UDim2.new(0, 14, 0.3, 0), Size = UDim2.fromOffset(MOB and 80 or 110, MOB and 28 or 40),
     }, UI.Gui)
     Corner(UI.OpenBtn, "full")
     UI.OpenStroke = Stroke(UI.OpenBtn, C.ACCENT, 1.5, 0)
+    local MS = MOB and 20 or 24
     local mini = New("Frame", {
-        Position = UDim2.fromOffset(8, 8), Size = UDim2.fromOffset(24, 24),
+        Position = UDim2.fromOffset(MOB and 4 or 8, MOB and 4 or 8), Size = UDim2.fromOffset(MS, MS),
         BackgroundColor3 = C.TEXT, BorderSizePixel = 0,
     }, UI.OpenBtn)
     Corner(mini, "full")
     Gradient(mini, C.ACCENT, C.ACCENT2, 45)
     Label({
-        Text = "C", Font = Enum.Font.GothamBold, TextSize = 14,
+        Text = "C", Font = Enum.Font.GothamBold, TextSize = MOB and 11 or 14,
         TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1),
     }, mini)
     Label({
-        Text = "Emotes", Font = Enum.Font.GothamBold, TextSize = 14,
-        Position = UDim2.new(0, 42, 0, 0), Size = UDim2.new(1, -50, 1, 0),
+        Text = "Emotes", Font = Enum.Font.GothamBold, TextSize = MOB and 12 or 14,
+        Position = UDim2.new(0, MOB and 28 or 42, 0, 0), Size = UDim2.new(1, -(MOB and 32 or 50), 1, 0),
     }, UI.OpenBtn)
     UI.OpenDot = New("Frame", {
-        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -2, 0, 2),
-        Size = UDim2.fromOffset(11, 11), BackgroundColor3 = C.GREEN, BorderSizePixel = 0, Visible = false,
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -1, 0, 1),
+        Size = UDim2.fromOffset(MOB and 8 or 11, MOB and 8 or 11), BackgroundColor3 = C.GREEN, BorderSizePixel = 0, Visible = false,
     }, UI.OpenBtn)
     Corner(UI.OpenDot, "full")
     Stroke(UI.OpenDot, C.PANEL, 2, 0)
@@ -1879,25 +2224,28 @@ local function BuildFloating()
 
     -- Toast (small message shown even when the window is closed)
     UI.Toast = New("Frame", {
-        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -84),
-        Size = UDim2.fromOffset(0, 40), AutomaticSize = Enum.AutomaticSize.X,
+        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -TOAST_Y1),
+        Size = UDim2.fromOffset(0, MOB and 24 or 40), AutomaticSize = Enum.AutomaticSize.X,
         BackgroundColor3 = C.PANEL, BackgroundTransparency = 1, BorderSizePixel = 0,
         Visible = false, ZIndex = 100,
     }, UI.Gui)
-    Corner(UI.Toast, 12)
+    Corner(UI.Toast, MOB and 8 or 12)
     UI.ToastStroke = Stroke(UI.Toast, C.ACCENT, 1, 1)
-    New("UIPadding", { PaddingLeft = UDim.new(0, 16), PaddingRight = UDim.new(0, 18) }, UI.Toast)
+    New("UISizeConstraint", { MaxSize = Vector2.new(MOB and 280 or 480, 1000) }, UI.Toast)
+    New("UIPadding", {
+        PaddingLeft = UDim.new(0, MOB and 10 or 16), PaddingRight = UDim.new(0, MOB and 12 or 18),
+    }, UI.Toast)
     New("UIListLayout", {
-        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 10),
+        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, MOB and 6 or 10),
         VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
     }, UI.Toast)
     UI.ToastDot = New("Frame", {
-        LayoutOrder = 1, Size = UDim2.fromOffset(8, 8), BackgroundColor3 = C.ACCENT,
+        LayoutOrder = 1, Size = UDim2.fromOffset(MOB and 6 or 8, MOB and 6 or 8), BackgroundColor3 = C.ACCENT,
         BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 101,
     }, UI.Toast)
     Corner(UI.ToastDot, "full")
     UI.ToastText = Label({
-        LayoutOrder = 2, Font = Enum.Font.GothamMedium, TextSize = 14, TextTransparency = 1,
+        LayoutOrder = 2, Font = Enum.Font.GothamMedium, TextSize = MOB and 11 or 14, TextTransparency = 1,
         AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0), ZIndex = 101,
     }, UI.Toast)
 end
@@ -1912,6 +2260,8 @@ local function BuildGui()
         Name = GUI_NAME, DisplayOrder = 50, ResetOnSpawn = false,
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling, IgnoreGuiInset = true,
     })
+    -- keeps the menu away from the phone notch / rounded corners
+    pcall(function() UI.Gui.ScreenInsets = Enum.ScreenInsets.DeviceSafeInsets end)
     ParentGui(UI.Gui)
 
     UI.Window = New("Frame", {
@@ -1924,12 +2274,26 @@ local function BuildGui()
     Gradient(WinStroke, C.ACCENT, C.ACCENT2, 45)
     UI.Scale = New("UIScale", {}, UI.Window)
 
+    -- phone: the window takes about 2/3 of the screen height; PC: fits with a margin.
+    -- It can never be bigger than the screen.
     local function UpdateScale()
-        if not UI.Gui then return end
+        if not UI.Gui or not UI.Window then return end
         local vp = UI.Gui.AbsoluteSize
-        BaseScale = math.clamp(math.min(vp.X / (WIN_W + 40), vp.Y / (WIN_H + 40)), 0.5, 1.1)
+        local w, h = UI.Window.Size.X.Offset, UI.Window.Size.Y.Offset
+        local fit
+        if MOB then
+            fit = math.min(vp.X * 0.74 / w, vp.Y * 0.66 / h)
+        else
+            fit = math.min(vp.X / (w + 40), vp.Y / (h + 40))
+        end
+        fit = fit * (UI_MULT[Settings.uiScale] or 1)
+        fit = math.min(fit, vp.X / (w + 8), vp.Y / (h + 8))
+        BaseScale = math.clamp(fit, 0.4, 1.1)
         if UI.Window.Visible then UI.Scale.Scale = BaseScale end
+        KeepOnScreen(UI.Window)
+        KeepOnScreen(UI.OpenBtn)   -- nil-safe: the button does not exist yet on the first call
     end
+    UI.UpdateScale = UpdateScale
     UpdateScale()
     UI.Scale.Scale = BaseScale
     table.insert(Conns, UI.Gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(UpdateScale))
@@ -1944,6 +2308,11 @@ local function BuildGui()
 
     BuildContent()   -- content first so the sidebar sits above the glow
     BuildSidebar()
+
+    -- builds the next page of cards while scrolling
+    table.insert(Conns, UI.Scroll:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+        MaybeFillMore()
+    end))
 
     -- resize grip
     local Grip = New("TextButton", {
@@ -1961,13 +2330,19 @@ local function BuildGui()
     MakeResizable(Grip)
 
     BuildFloating()
+    KeepOnScreen(UI.OpenBtn)
 
-    -- animated bits: footer spinner + loading skeleton
-    local spinRot = 0
+    -- animated bits: footer spinner + loading skeleton (30 fps is plenty, and lighter)
+    local spinRot, acc = 0, 0
     table.insert(Conns, RunService.Heartbeat:Connect(function(dt)
-        if not UI.Window.Visible then return end
+        if not UI.Window or not UI.Window.Visible then return end
+        if not loading and not Skeleton.on then return end
+        acc += dt
+        if acc < 1 / 30 then return end
+        local step = acc
+        acc = 0
         if loading and UI.SpinGrad then
-            spinRot = (spinRot + dt * 420) % 360
+            spinRot = (spinRot + step * 420) % 360
             UI.SpinGrad.Rotation = spinRot
         end
         if Skeleton.on then
@@ -1983,6 +2358,7 @@ end
 Unload = function()
     running = false
     session += 1
+    if Anim.off then SetAnimateOff(false) end   -- give the normal animations back
     for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
     Conns = {}
     if UI.Gui then pcall(function() UI.Gui:Destroy() end) end
@@ -2255,7 +2631,7 @@ local function FetchAllEmotes(token)
         SetStatus(string.format("Loaded %s emotes", Fmt(cardCount)), 4)
     else
         SetStatus("Couldn't load the emote list (favorites still work)")
-        ShowToast("Couldn't load the emote list", 4, "err")
+        ShowToast("Couldn't load the emote list", 3, "err")
     end
 end
 
@@ -2292,7 +2668,7 @@ local function ValidateFavorites(token)
             ApplyFilter()
         end
         if removed > 0 then
-            ShowToast("Some favorites are no longer available and were removed", 4, "warn")
+            ShowToast("Deleted favorites were removed", 2.5, "warn")
         end
     end)
 end
@@ -2311,12 +2687,12 @@ do
     table.sort(favList, function(a, b) return a.f.order < b.f.order end)
     for _, e in ipairs(favList) do
         insertIdx += 1
-        MakeCard(e.id, e.f.name or ("Emote " .. ToId(e.id)), insertIdx, e.f.name == nil)
+        MakeCardData(e.id, e.f.name or ("Emote " .. ToId(e.id)), insertIdx, e.f.name == nil)
     end
     for _, e in ipairs(Recent) do
         if not Cards[e.id] then
             insertIdx += 1
-            MakeCard(e.id, e.name or ("Emote " .. ToId(e.id)), insertIdx, e.name == nil)
+            MakeCardData(e.id, e.name or ("Emote " .. ToId(e.id)), insertIdx, e.name == nil)
         end
     end
 end
@@ -2332,6 +2708,7 @@ end))
 
 -- a respawn cancels whatever emote was playing
 table.insert(Conns, LocalPlayer.CharacterAdded:Connect(function()
+    Anim.off = false
     SetNowPlaying(nil)
 end))
 
