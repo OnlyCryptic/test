@@ -5,6 +5,10 @@
     - Press "," or tap the "Emotes" button to open / close
     - Favorites are saved in CrypticFavs.json
     - Most favorited emotes (all users) show right after your favorites (Firebase)
+    - Delta users: emotes from the Roblox catalog (game:HttpGet) load first and
+      show right after the Firebase ones; emotes from other sources come below
+    Order in the grid: 1) your favorites  2) most favorited (Firebase)
+                       3) Delta catalog   4) everything else
 ]]
 
 local env = (getgenv and getgenv()) or _G
@@ -392,6 +396,7 @@ local function StyleCard(card)
     local rank = Pop.rank[card.id]
     card.btn.LayoutOrder            = (fav and fav.order)
         or (rank and (1000000 + rank))
+        or (card.tier == "delta" and (1500000 + card.idx))
         or (2000000 + card.idx)
     if card.rankLbl then
         card.rankLbl.Visible = rank ~= nil
@@ -416,8 +421,8 @@ local function ToggleFav(card)
     ApplyFilter()
 end
 
-local function MakeCard(id, name, idx, placeholder)
-    local card = { id = id, name = name, idx = idx, placeholder = placeholder }
+local function MakeCard(id, name, idx, placeholder, tier)
+    local card = { id = id, name = name, idx = idx, placeholder = placeholder, tier = tier }
 
     local btn = New("TextButton", {
         Name = ToId(id), Text = "", AutoButtonColor = false,
@@ -474,14 +479,20 @@ local function MakeCard(id, name, idx, placeholder)
     return card
 end
 
--- Adds an emote coming from the catalog (ignores duplicates)
-local function AddEmote(id, name)
+-- Adds an emote coming from the catalog (ignores duplicates and deleted emotes)
+-- tier: optional, "delta" puts the emote in the Delta group (after the Firebase ones)
+local function AddEmote(id, name, tier)
     if not running then return false end
     id = tonumber(id)
     if not id or type(name) ~= "string" or name == "" then return false end
+    if name:find("Content Deleted", 1, true) then return false end
 
     local existing = Cards[id]
     if existing then
+        if tier and not existing.tier then
+            existing.tier = tier
+            StyleCard(existing)
+        end
         if existing.placeholder then
             existing.placeholder = false
             SetCardName(existing, name)
@@ -492,7 +503,7 @@ local function AddEmote(id, name)
     end
 
     insertIdx += 1
-    MakeCard(id, name, insertIdx, false)
+    MakeCard(id, name, insertIdx, false, tier)
     if cardCount % 25 == 0 then task.wait() end -- keeps the game smooth while loading
     return running
 end
@@ -1146,6 +1157,20 @@ local function HttpGetSafe(url)
     return nil
 end
 
+-- True when the script is running on the Delta executor
+local function IsDelta()
+    local ok, name = pcall(function() return identifyexecutor and identifyexecutor() end)
+    return ok and type(name) == "string" and name:lower():find("delta", 1, true) ~= nil
+end
+
+-- Only real emote assets (no bundles, no other asset types)
+local function IsEmoteItem(v)
+    if type(v) ~= "table" or not v.id or type(v.name) ~= "string" then return false end
+    if v.itemType and v.itemType ~= "Asset" then return false end
+    if v.assetType and tonumber(v.assetType) ~= 61 then return false end
+    return true
+end
+
 local function GetEnum(group, name)
     local ok, v = pcall(function() return Enum[group][name] end)
     if ok then return v end
@@ -1184,8 +1209,8 @@ local function FetchAllEmotes(token)
         return running and token == session and ScreenGui ~= nil
     end
 
-    local function Add(id, name)
-        local added = AddEmote(id, name)
+    local function Add(id, name, tier)
+        local added = AddEmote(id, name, tier)
         if added then total += 1 end
         return added
     end
@@ -1251,19 +1276,19 @@ local function FetchAllEmotes(token)
         return nil
     end
 
-    local function FetchViaHttp()
+    local function FetchViaHttp(tier)
         local data, base
         for i, b in ipairs(ENDPOINTS) do
             if not alive() then return 0 end
             data = FetchPage(b, "")
-            if data then base = i break end
+            if data then base = i; break end
         end
         if not base then return 0 end
 
         local got, pages = 0, 0
         while alive() do
             for _, v in ipairs(data.data) do
-                if v.id and v.name and Add(v.id, v.name) then got += 1 end
+                if IsEmoteItem(v) and Add(v.id, v.name, tier) then got += 1 end
             end
             pages += 1
             Progress()
@@ -1316,8 +1341,17 @@ local function FetchAllEmotes(token)
         if #list > 0 then WriteJsonFile(CACHE_FILE, list) end
     end
 
-    local got = FetchViaGame()
-    if alive() and got < MIN_OK then got += FetchViaHttp() end
+    local got = 0
+    if IsDelta() then
+        -- Delta: catalog over game:HttpGet first (these show after the Firebase ones),
+        -- then the other methods add whatever is still missing below them
+        SetStatus("Loading emotes (Delta)...")
+        got += FetchViaHttp("delta")
+        if alive() then got += FetchViaGame() end
+    else
+        got = FetchViaGame()
+        if alive() and got < MIN_OK then got += FetchViaHttp() end
+    end
 
     if alive() and got < MIN_OK then
         local extra = AddList(DecodeJson(HttpGetSafe(REMOTE_LIST)))
