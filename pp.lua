@@ -4,6 +4,7 @@
     - English only
     - Press "," or tap the "Emotes" button to open / close
     - Favorites are saved in CrypticFavs.json
+    - Most favorited emotes (all users) show right after your favorites (Firebase)
 ]]
 
 local env = (getgenv and getgenv()) or _G
@@ -199,6 +200,7 @@ local defaultStatus = "Loading emotes..."
 local ScreenGui, Window, OpenBtn, Scroll, Search, RandomCard
 local EmptyLbl, SubtitleLbl, StatusLbl, TabAll, TabFav, Toast, UIScaleObj
 local BaseScale = 1
+local Pop = { rank = {} }   -- global popularity (Firebase), filled in below
 
 ----------------------------------------------------------------
 -- UI feedback
@@ -363,11 +365,13 @@ local function PlayEmote(name, id)
     task.spawn(function()
         local state = CheckAsset(id)
         if state == "gone" then
-            if IsFav(id) then
+            if Pop.DropGone then
+                Pop.DropGone(id)
+            elseif IsFav(id) then
                 RemoveFav(id)
                 RemoveCard(id)
-                ApplyFilter()
             end
+            ApplyFilter()
             ShowToast("This emote is no longer available", 4)
         else
             ShowToast("Couldn't play that emote, try again", 3)
@@ -385,7 +389,14 @@ local function StyleCard(card)
     card.stroke.Transparency        = fav and 0.05 or 0.45
     card.star.TextColor3            = fav and C.GOLD or C.SUB
     card.star.BackgroundTransparency = fav and 0.15 or 0.45
-    card.btn.LayoutOrder            = fav and fav.order or (1000 + card.idx)
+    local rank = Pop.rank[card.id]
+    card.btn.LayoutOrder            = (fav and fav.order)
+        or (rank and (1000000 + rank))
+        or (2000000 + card.idx)
+    if card.rankLbl then
+        card.rankLbl.Visible = rank ~= nil
+        if rank then card.rankLbl.Text = "#" .. rank end
+    end
 end
 
 local function SetCardName(card, name)
@@ -394,11 +405,13 @@ local function SetCardName(card, name)
 end
 
 local function ToggleFav(card)
-    if IsFav(card.id) then
-        RemoveFav(card.id)
-    else
+    local nowFav = not IsFav(card.id)
+    if nowFav then
         AddFav(card.id, card.name)
+    else
+        RemoveFav(card.id)
     end
+    if Pop.Vote then Pop.Vote(card.id, nowFav) end
     StyleCard(card)
     ApplyFilter()
 end
@@ -433,6 +446,14 @@ local function MakeCard(id, name, idx, placeholder)
         Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -28, 0, 4),
     }, btn)
     Corner(card.star, 12)
+
+    card.rankLbl = New("TextLabel", {
+        Text = "", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.GOLD,
+        BackgroundColor3 = Color3.fromRGB(10, 10, 18), BackgroundTransparency = 0.35,
+        BorderSizePixel = 0, Visible = false,
+        Size = UDim2.fromOffset(32, 18), Position = UDim2.new(0, 4, 0, 6),
+    }, btn)
+    Corner(card.rankLbl, 9)
 
     StyleCard(card)
 
@@ -474,6 +495,318 @@ local function AddEmote(id, name)
     MakeCard(id, name, insertIdx, false)
     if cardCount % 25 == 0 then task.wait() end -- keeps the game smooth while loading
     return running
+end
+
+----------------------------------------------------------------
+-- Global popularity (Firebase Realtime Database, REST API)
+-- Shows the most favorited emotes (across all users) right after
+-- the user's own favorites.
+----------------------------------------------------------------
+Pop.URL           = "https://cryptic-emotes-default-rtdb.firebaseio.com"
+Pop.API_KEY       = "AIzaSyDvtmH-qeG9soLSwayhG1b-pDK4WEXVuFY"
+Pop.MIN_VOTES     = 6     -- any emote saved by 6+ people always shows
+Pop.TOP_COUNT     = 100   -- the top 100 also show...
+Pop.MIN_TOP_VOTES = 2     -- ...as long as at least 2 people saved them (use 1 to show all)
+Pop.REFRESH_SECS  = 300   -- refresh the ranking every 5 minutes
+Pop.UID_FILE      = "CrypticUid.json"
+Pop.OWNER_UID     = ""    -- paste YOUR Firebase UID here to enable the admin cleanup (only you)
+
+Pop.auth     = { uid = nil, idToken = nil, refreshToken = nil, exp = 0 }
+Pop.mine     = {}   -- [emoteId] = true  (votes this user has on the server)
+Pop.pending  = {}   -- [emoteId] = true/false (waiting to be sent)
+Pop.checked  = {}   -- [emoteId] = "ok" / "bad"
+Pop.names    = {}   -- [emoteId] = emote name (from Roblox)
+Pop.ready    = false
+
+local httpReq = (syn and syn.request) or request or http_request or (http and http.request)
+
+local function fbRequest(method, url, body, contentType)
+    if not httpReq then return false end
+    local ok, res = pcall(httpReq, {
+        Url = url, Method = method,
+        Headers = { ["Content-Type"] = contentType or "application/json" },
+        Body = body,
+    })
+    if not ok or type(res) ~= "table" then return false end
+    local code = res.StatusCode or 0
+    if code < 200 or code >= 300 then return false end
+    local data
+    if type(res.Body) == "string" and res.Body ~= "" then
+        local okd, d = pcall(function() return HttpService:JSONDecode(res.Body) end)
+        if okd then data = d end
+    end
+    return true, data
+end
+
+-- Anonymous sign-in: every device gets one fixed identity (this is what stops double voting)
+local function fbSignUp()
+    local ok, data = fbRequest("POST",
+        "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=" .. Pop.API_KEY,
+        HttpService:JSONEncode({ returnSecureToken = true }))
+    if not ok or type(data) ~= "table" or not data.idToken then return false end
+    Pop.auth.uid          = data.localId
+    Pop.auth.idToken      = data.idToken
+    Pop.auth.refreshToken = data.refreshToken
+    Pop.auth.exp          = os.time() + 3000
+    return true
+end
+
+local function fbEnsureToken()
+    local a = Pop.auth
+    if a.idToken and os.time() < a.exp then return true end
+    if not a.refreshToken then return false end
+    local ok, data = fbRequest("POST",
+        "https://securetoken.googleapis.com/v1/token?key=" .. Pop.API_KEY,
+        "grant_type=refresh_token&refresh_token=" .. a.refreshToken,
+        "application/x-www-form-urlencoded")
+    if not ok or type(data) ~= "table" or not data.id_token then return false end
+    if a.uid and data.user_id and data.user_id ~= a.uid then return false end
+    a.idToken, a.refreshToken = data.id_token, data.refresh_token
+    a.uid = a.uid or data.user_id
+    a.exp = os.time() + 3000
+    return true
+end
+
+local function fbLogin()
+    -- reuse the saved identity so we don't create a new account on every run
+    if readfile then
+        local okf, raw = pcall(readfile, Pop.UID_FILE)
+        if okf and type(raw) == "string" and raw ~= "" then
+            local okd, d = pcall(function() return HttpService:JSONDecode(raw) end)
+            if okd and type(d) == "table" and d.uid and d.refreshToken then
+                Pop.auth.uid, Pop.auth.refreshToken = d.uid, d.refreshToken
+                if fbEnsureToken() then return true end
+            end
+        end
+    end
+    Pop.auth = { uid = nil, idToken = nil, refreshToken = nil, exp = 0 }
+    if not fbSignUp() then return false end
+    if writefile then
+        pcall(function()
+            writefile(Pop.UID_FILE, HttpService:JSONEncode({
+                uid = Pop.auth.uid, refreshToken = Pop.auth.refreshToken,
+            }))
+        end)
+    end
+    return true
+end
+
+local function fbSendVote(id, on)
+    if not fbEnsureToken() then return false end
+    local url = string.format("%s/votes/%s/%s.json?auth=%s",
+        Pop.URL, ToId(id), Pop.auth.uid, Pop.auth.idToken)
+    local ok = fbRequest(on and "PUT" or "DELETE", url, on and "true" or nil)
+    return ok
+end
+
+-- Called by the star button (queued + sent in the background, so spamming the star is safe)
+function Pop.Vote(id, on)
+    Pop.pending[id] = on and true or false
+end
+
+-- Makes sure the emote really exists and is an emote (type 61) before showing it
+local function checkEmote(id)
+    if Pop.checked[id] then return Pop.checked[id] end
+    local ok, info = pcall(function()
+        return MarketplaceService:GetProductInfo(id, Enum.InfoType.Asset)
+    end)
+    if ok and type(info) == "table" then
+        if info.AssetTypeId == 61 and not (type(info.Name) == "string"
+            and info.Name:find("Content Deleted", 1, true)) then
+            Pop.checked[id] = "ok"
+            Pop.names[id] = info.Name
+            return "ok", info.Name
+        end
+        Pop.checked[id] = "bad"
+        return "bad"
+    end
+    local msg = tostring(info):lower()
+    if msg:find("http 400", 1, true) or msg:find("http 404", 1, true)
+    or msg:find("not found", 1, true) or msg:find("does not exist", 1, true)
+    or msg:find("invalid", 1, true) then
+        Pop.checked[id] = "bad"
+        return "bad"
+    end
+    return "unknown"
+end
+
+local function applyRanks(picked)
+    table.clear(Pop.rank)
+    local n = 0
+    for _, item in ipairs(picked) do
+        if Pop.checked[item.id] ~= "bad" then
+            n += 1
+            Pop.rank[item.id] = n
+        end
+    end
+    for _, card in pairs(Cards) do StyleCard(card) end
+end
+
+-- Roblox deleted this emote: remove it from favorites, the grid, the ranking and our own vote
+function Pop.DropGone(id)
+    Pop.checked[id] = "bad"
+    Pop.rank[id] = nil
+    if Favorites[id] then RemoveFav(id) end
+    RemoveCard(id)
+    Pop.pending[id] = false
+end
+
+local function processVotes(data, alive)
+    local list, mine = {}, {}
+    if type(data) == "table" then
+        for emoteId, users in pairs(data) do
+            local id = tonumber(emoteId)
+            if id and type(users) == "table" then
+                local n = 0
+                for _ in pairs(users) do n += 1 end
+                if users[Pop.auth.uid] then mine[id] = true end
+                list[#list + 1] = { id = id, n = n }
+            end
+        end
+    end
+    Pop.mine  = mine
+    Pop.ready = true   -- from now on pending votes can be sent safely
+    Pop.allIds = {}
+    for _, item in ipairs(list) do Pop.allIds[#Pop.allIds + 1] = item.id end
+
+    table.sort(list, function(a, b)
+        if a.n ~= b.n then return a.n > b.n end
+        return a.id < b.id
+    end)
+
+    local picked = {}
+    for rank, item in ipairs(list) do
+        if item.n >= Pop.MIN_VOTES or (rank <= Pop.TOP_COUNT and item.n >= Pop.MIN_TOP_VOTES) then
+            picked[#picked + 1] = item
+        end
+    end
+
+    applyRanks(picked)
+    ApplyFilter()
+
+    -- Check every popular emote against Roblox (a few per round, results are remembered):
+    --   deleted / not an emote -> cleaned everywhere
+    --   missing from this player's catalog -> added
+    local checks = 0
+    for _, item in ipairs(picked) do
+        if not alive() then return end
+        local id = item.id
+        if Pop.checked[id] == nil and checks < 25 then
+            checkEmote(id)
+            checks += 1
+            task.wait(0.5)
+        end
+        local state = Pop.checked[id]
+        if state == "ok" and not Cards[id] and Pop.names[id] then
+            insertIdx += 1
+            MakeCard(id, Pop.names[id], insertIdx, false)
+        elseif state == "bad" then
+            Pop.DropGone(id)
+        end
+    end
+
+    applyRanks(picked)
+    ApplyFilter()
+end
+
+-- Admin cleanup (runs ONLY for the account whose UID is Pop.OWNER_UID):
+-- deletes the votes of emotes Roblox removed, from Firebase for everyone.
+local function strictCheck(id)
+    local ok, info = pcall(function()
+        return MarketplaceService:GetProductInfo(id, Enum.InfoType.Asset)
+    end)
+    if ok and type(info) == "table" then
+        if info.AssetTypeId ~= 61 then return "gone" end
+        if type(info.Name) == "string" and info.Name:find("Content Deleted", 1, true) then
+            return "gone"
+        end
+        return "alive"
+    end
+    local msg = tostring(info):lower()
+    if msg:find("http 404", 1, true) or msg:find("not found", 1, true)
+    or msg:find("does not exist", 1, true) then
+        return "gone"
+    end
+    return "unknown"   -- network / rate limit: never delete anything
+end
+
+function Pop.AdminCleanup(alive)
+    if Pop.OWNER_UID == "" or Pop.auth.uid ~= Pop.OWNER_UID then return end
+    local ids = Pop.allIds or {}
+    local deleted = 0
+    for _, id in ipairs(ids) do
+        if not alive() then return end
+        if strictCheck(id) == "gone" then
+            task.wait(4)                       -- second confirmation before deleting for everyone
+            if alive() and strictCheck(id) == "gone" and fbEnsureToken() then
+                local url = string.format("%s/votes/%s.json?auth=%s",
+                    Pop.URL, ToId(id), Pop.auth.idToken)
+                if fbRequest("DELETE", url) then
+                    deleted += 1
+                    Pop.DropGone(id)
+                end
+            end
+        end
+        task.wait(0.6)
+    end
+    if alive() then
+        ShowToast(string.format("Cleanup done: %d removed from Firebase", deleted), 4)
+    end
+end
+
+function Pop.Start(token)
+    if not httpReq then return end
+    local function alive() return running and token == session end
+
+    -- ranking loop
+    task.spawn(function()
+        if not fbLogin() then return end
+        local first = true
+        while alive() do
+            local ok, data = fbRequest("GET", Pop.URL .. "/votes.json")
+            if ok then
+                processVotes(data, alive)
+                if first then
+                    first = false
+                    task.spawn(Pop.AdminCleanup, alive)
+                    -- upload favorites saved before this feature existed
+                    for id in pairs(Favorites) do
+                        if not Pop.mine[id] and Pop.pending[id] == nil then
+                            Pop.pending[id] = true
+                        end
+                    end
+                end
+            end
+            for _ = 1, Pop.REFRESH_SECS do
+                if not alive() then return end
+                task.wait(1)
+            end
+        end
+    end)
+
+    -- vote sender loop
+    task.spawn(function()
+        while alive() do
+            task.wait(1.5)
+            if Pop.ready and next(Pop.pending) ~= nil then
+                local ids = {}
+                for id in pairs(Pop.pending) do ids[#ids + 1] = id end
+                for _, id in ipairs(ids) do
+                    if not alive() then return end
+                    local on = Pop.pending[id]
+                    Pop.pending[id] = nil
+                    if on ~= nil and (Pop.mine[id] == true) ~= on then
+                        if fbSendVote(id, on) then
+                            Pop.mine[id] = on or nil
+                        elseif Pop.pending[id] == nil then
+                            Pop.pending[id] = on -- retry later
+                        end
+                    end
+                    task.wait(0.3)
+                end
+            end
+        end
+    end)
 end
 
 ----------------------------------------------------------------
@@ -1030,6 +1363,7 @@ local function ValidateFavorites(token)
                 if state == "gone" then
                     Favorites[id] = nil
                     RemoveCard(id)
+                    if Pop.DropGone then Pop.DropGone(id) end
                     changed, removed = true, removed + 1
                 elseif state == "ok" and name and f.name ~= name then
                     f.name = name
@@ -1084,3 +1418,4 @@ session += 1
 local myToken = session
 task.spawn(function() FetchAllEmotes(myToken) end)
 ValidateFavorites(myToken)
+Pop.Start(myToken)
