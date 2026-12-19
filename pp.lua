@@ -14,8 +14,28 @@
 ]]
 
 local env = (getgenv and getgenv()) or _G
-if type(env.CrypticEmotesUnload) == "function" then
-    pcall(env.CrypticEmotesUnload) -- re-running the script replaces the old copy
+
+-- Single instance: running the script again never builds a second menu and never
+-- reloads the emotes. It just opens the menu that is already running and tells you.
+do
+    local inst = env.CrypticEmotesInstance
+    if type(inst) == "table" and type(inst.alive) == "function" then
+        local okA, alive = pcall(inst.alive)
+        if okA and alive then
+            pcall(inst.focus)
+            return
+        end
+    end
+    -- nothing alive (failed start, rejoin, older version): clean up what is left, start fresh
+    if type(env.CrypticEmotesUnload) == "function" then
+        pcall(env.CrypticEmotesUnload)
+    end
+    local t0 = os.clock()
+    env.CrypticEmotesInstance = {   -- claimed right away, so two quick runs cannot both start
+        t = t0,
+        alive = function() return os.clock() - t0 < 10 end,
+        focus = function() end,
+    }
 end
 
 ----------------------------------------------------------------
@@ -53,20 +73,21 @@ local MOB = UIS.TouchEnabled and not UIS.KeyboardEnabled
 
 -- Window geometry (design size, the window can be resized by the user)
 local WIN_W, WIN_H = 780, 510
-local MIN_W, MIN_H = 620, 470
+local MIN_W, MIN_H = 620, 500
 local SB_W         = 188   -- sidebar width
 if MOB then
-    WIN_W, WIN_H = 560, 350
-    MIN_W, MIN_H = 480, 350
+    WIN_W, WIN_H = 560, 366
+    MIN_W, MIN_H = 480, 366
     SB_W         = 146
 end
 local TOP_H    = MOB and 48 or 64    -- top bar height
 local HDR_H    = MOB and 40 or 46    -- section header height
 local FOOT_H   = MOB and 26 or 32    -- footer height
 local GRID_Y   = TOP_H + HDR_H + 4
-local NAV_H    = MOB and 28 or 38
-local NAV_STEP = MOB and 30 or 42
+local NAV_H    = MOB and 26 or 36
+local NAV_STEP = MOB and 28 or 40
 local NAV_Y0   = MOB and 66 or 98
+local NAV_ANIM_Y = NAV_Y0 + NAV_STEP * 3 + NAV_H + (MOB and 26 or 28)   -- the Animations button sits under its own divider
 
 -- Lag protection: only a few cards exist at the same time
 local PAGE       = MOB and 24 or 40     -- cards built per "page"
@@ -412,6 +433,7 @@ local fillToken, filling = 0, false
 local UI = { Nav = {} }
 local Skeleton = { on = false, frames = {} }
 local Anm = {}                       -- animation packs (defined further down)
+local Rig = { r6 = false }           -- R15 guard (defined further down)
 
 local defaultStatus = "Loading emotes..."
 local tempStatus, hoverText
@@ -457,10 +479,10 @@ local TOAST_Y1 = MOB and 36 or 84
 -- kind: nil (info) / "ok" / "err" / "warn"   (errors always show, the rest can be turned off)
 local function ShowToast(text, secs, kind)
     if not UI.Toast or not running then return end
-    if kind ~= "err" and not Settings.notifications then return end
+    if kind ~= "err" and kind ~= "alert" and not Settings.notifications then return end
     toastToken += 1
     local tok = toastToken
-    local col = ({ ok = C.GREEN, err = C.RED, warn = C.GOLD })[kind or ""] or C.ACCENT
+    local col = ({ ok = C.GREEN, err = C.RED, warn = C.GOLD, alert = C.GOLD })[kind or ""] or C.ACCENT
 
     UI.ToastText.Text = text
     UI.ToastDot.BackgroundColor3 = col
@@ -798,6 +820,7 @@ SetTab = function(name)
     if UI.AnimReset then UI.AnimReset.Visible = isAnim end
     UI.Search.PlaceholderText = isAnim and "Search animations..." or "Search emotes..."
     if (prev == "anim") ~= isAnim and UI.Search.Text ~= "" then UI.Search.Text = "" end
+    if isAnim and prev ~= "anim" and Anm.OnEnter then Anm.OnEnter() end
     ApplyFilter()
     UI.Scroll.CanvasPosition = Vector2.new(0, 0)
 end
@@ -998,13 +1021,49 @@ PlayEmote = function(name, id)
     local hum  = char and char:FindFirstChildOfClass("Humanoid")
     if not hum then return ShowToast("Character not found", 2.5, "err") end
     if hum.RigType ~= Enum.HumanoidRigType.R15 then
-        return ShowToast("Emotes need an R15 avatar", 3, "err")
+        return ShowToast("Your character isn't R15. Emotes need R15", 3, "err")
     end
     playBusy = true
     task.spawn(function()
         pcall(DoPlay, name, id)
         playBusy = false
     end)
+end
+
+----------------------------------------------------------------
+-- R15 guard: emotes and animations only work with R15 characters
+----------------------------------------------------------------
+Rig.Get = function()   -- "R15" / "R6" / nil (no character or humanoid yet)
+    local char = LocalPlayer.Character
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return nil end
+    if hum.RigType == Enum.HumanoidRigType.R6 then return "R6" end
+    return "R15"
+end
+
+-- runs once a second (and on every respawn); only speaks when something changes
+Rig.Check = function()
+    local now = Rig.Get()
+    if not now then return end
+    local was = Rig.last
+    Rig.last = now
+    Rig.r6 = (now == "R6")
+    if was == now then return end
+
+    if now == "R6" then
+        -- whatever was playing cannot continue
+        if Anim.off then SetAnimateOff(false) end
+        SetNowPlaying(nil)
+        if was == "R15" then
+            ShowToast("Your character isn't R15 anymore. Emotes and animations are off until it is R15 again", 5, "err")
+        else
+            ShowToast("Your character isn't R15. Emotes and animations only work with R15", 5, "err")
+        end
+    elseif was == "R6" then
+        ShowToast("R15 detected. Emotes and animations work again", 3, "ok")
+        if Anm.Reapply then Anm.Reapply() end
+    end
+    if Anm.OnRig then Anm.OnRig() end
 end
 
 ----------------------------------------------------------------
@@ -1986,14 +2045,19 @@ function Anm.Install()
         end
     end
 
+    function Anm.Reapply()
+        if next(Effective()) then Anm.Push() end
+    end
+
     ------------------------------------------------------------
     -- Selecting packs / slots
     ------------------------------------------------------------
     local RefreshAll   -- assigned when the page is built
+    Anm.OnRig = function() if RefreshAll then RefreshAll() end end   -- R15 / R6 changed
 
     local function Announce(r, label)
         if r == "r6" then
-            ShowToast("Animation packs need an R15 avatar", 2.5, "err")
+            ShowToast("Your character isn't R15. Animations need R15", 3, "err")
         elseif r == "noanim" then
             ShowToast("This game has no default Animate script", 2.5, "warn")
         elseif r == "applied" then
@@ -2469,10 +2533,16 @@ function Anm.Install()
                     chip.dot.Visible = key ~= "pack" and sel.names[key] ~= nil
                 end
             end
-            if target == "pack" then
-                Hint.Text = "Tap an animation to use it. Tap it again to go back to default."
+            if Rig.r6 then
+                Hint.Text = "Your character isn't R15, so animations are off"
+                Hint.TextColor3 = C.GOLD
             else
-                Hint.Text = "Only the " .. SLOT_LABEL[target] .. " animation changes. Tap the picked one again to clear it."
+                Hint.TextColor3 = C.MUTED
+                if target == "pack" then
+                    Hint.Text = "Tap an animation to use it. Tap it again to go back to default."
+                else
+                    Hint.Text = "Only the " .. SLOT_LABEL[target] .. " animation changes. Tap the picked one again to clear it."
+                end
             end
             for _, card in ipairs(cards) do PaintCard(card) end
             if currentTab == "anim" and UI.Result then UI.Result.Text = StatusText() end
@@ -2482,6 +2552,10 @@ function Anm.Install()
         local function UseEntry(entry)
             local key = IdStr(entry)
             if busy[key] then return end
+            if Rig.Get() == "R6" then
+                ShowToast("Your character isn't R15. Animations need R15", 3, "err")
+                return
+            end
             local name = FindImported(entry.Id)
             if name then
                 if target == "pack" then TogglePack(name) else PickSlot(target, name) end
@@ -2748,6 +2822,12 @@ function Anm.Install()
             if pasted then LoadPasted(pasted) else StartBrowse(raw) end
         end
 
+        -- opening the tab again retries a search that failed
+        function Anm.OnEnter()
+            if failMsg and not loading and not favMode then lastRaw = nil end
+            RefreshAll()
+        end
+
         -- card size setting
         function Anm.OnSize()
             local s = SIZES[Settings.cardSize] or SIZES.medium
@@ -2876,14 +2956,25 @@ local function BuildSidebar()
 
     -- Navigation
     Label({
-        Text = "BROWSE", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.MUTED,
+        Text = "EMOTES", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.MUTED,
         Position = UDim2.new(0, 20, 0, MOB and 50 or 78), Size = UDim2.new(1, -40, 0, 14),
     }, Sidebar)
     NavButton(Sidebar, "all",      "All",       UDim2.new(0, 10, 0, NAV_Y0),                 true)
     NavButton(Sidebar, "fav",      "Favorites", UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP),      true)
     NavButton(Sidebar, "pop",      "Popular",   UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP * 2),  true)
     NavButton(Sidebar, "recent",   "Recent",    UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP * 3),  true)
-    NavButton(Sidebar, "anim",     "Animations", UDim2.new(0, 10, 0, NAV_Y0 + NAV_STEP * 4), false)
+
+    -- divider: emotes above, animations below
+    local SEP_Y = NAV_Y0 + NAV_STEP * 3 + NAV_H + 6
+    New("Frame", {
+        Position = UDim2.new(0, 20, 0, SEP_Y), Size = UDim2.new(1, -40, 0, 1),
+        BackgroundColor3 = C.STROKE, BackgroundTransparency = 0.35, BorderSizePixel = 0,
+    }, Sidebar)
+    Label({
+        Text = "ANIMATIONS", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.MUTED,
+        Position = UDim2.new(0, 20, 0, SEP_Y + (MOB and 5 or 7)), Size = UDim2.new(1, -40, 0, 14),
+    }, Sidebar)
+    NavButton(Sidebar, "anim",     "Animations", UDim2.new(0, 10, 0, NAV_ANIM_Y), false)
     NavButton(Sidebar, "settings", "Settings",  UDim2.new(0, 10, 1, -(NPH + 12 + NAV_H + 8)), false)
 
     -- Now playing card
@@ -3571,6 +3662,7 @@ end
 -- Unload
 ----------------------------------------------------------------
 Unload = function()
+    if not running and UI.Gui == nil then return end   -- already unloaded
     running = false
     session += 1
     if Anim.off then SetAnimateOff(false) end   -- give the normal animations back
@@ -3580,8 +3672,27 @@ Unload = function()
     if UI.Gui then pcall(function() UI.Gui:Destroy() end) end
     UI.Gui = nil
     if env.CrypticEmotesUnload == Unload then env.CrypticEmotesUnload = nil end
+    local mine = env.CrypticEmotesInstance
+    if mine and mine.unload == Unload then env.CrypticEmotesInstance = nil end
 end
 env.CrypticEmotesUnload = Unload
+do
+    local t0 = (env.CrypticEmotesInstance and env.CrypticEmotesInstance.t) or os.clock()
+    env.CrypticEmotesInstance = {
+        t = t0,
+        unload = Unload,
+        alive = function()
+            if not running then return false end
+            if UI.Gui == nil then return os.clock() - t0 < 10 end   -- still building the menu
+            return UI.Gui.Parent ~= nil and UI.Gui:IsDescendantOf(game)
+        end,
+        focus = function()
+            if not running or not UI.Window then return end
+            SetOpen(true)
+            ShowToast("Cryptic Emotes is already running", 2.5, "alert")
+        end,
+    }
+end
 
 
 ----------------------------------------------------------------
@@ -3923,9 +4034,12 @@ table.insert(Conns, UIS.InputBegan:Connect(function(inp, gameProcessed)
 end))
 
 -- a respawn cancels whatever emote was playing
-table.insert(Conns, LocalPlayer.CharacterAdded:Connect(function()
+table.insert(Conns, LocalPlayer.CharacterAdded:Connect(function(char)
     Anim.off = false
     SetNowPlaying(nil)
+    task.spawn(function()   -- R15 / R6 check as soon as the new humanoid exists
+        if char:WaitForChild("Humanoid", 10) and running then Rig.Check() end
+    end)
 end))
 
 SetOpen(true)
@@ -3933,6 +4047,12 @@ Anm.AutoApply()
 
 session += 1
 local myToken = session
+task.spawn(function()   -- R15 guard: also catches a character that turns into R6 (morphs, avatar changes)
+    while running and myToken == session do
+        Rig.Check()
+        task.wait(1)
+    end
+end)
 task.spawn(function() FetchAllEmotes(myToken) end)
 ValidateFavorites(myToken)
 Pop.Start(myToken)
