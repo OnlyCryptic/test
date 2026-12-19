@@ -512,6 +512,24 @@ local function ShowToast(text, secs, kind)
 end
 
 ----------------------------------------------------------------
+-- Links: Discord invite + main script (copy buttons)
+----------------------------------------------------------------
+local DISCORD_LINK = "https://discord.gg/QSvQJs7BdP"
+local MAIN_SCRIPT  = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/OnlyCryptic/Cryptic/main/main.lua"))()'
+
+local function CopyText(text, what)
+    local fn = setclipboard or toclipboard or set_clipboard
+    if not fn and type(Clipboard) == "table" and Clipboard.set then fn = Clipboard.set end
+    local ok = false
+    if fn then ok = pcall(fn, text) end
+    if ok then
+        ShowToast(what .. " copied", 1.6, "ok")
+    else
+        ShowToast("Copy is not supported here. " .. what .. ": " .. text, 4, "warn")
+    end
+end
+
+----------------------------------------------------------------
 -- Ordering + card painting
 ----------------------------------------------------------------
 -- All tab : 1) your favorites 2) the random "featured" emotes 3) Delta catalog 4) the rest
@@ -2111,12 +2129,23 @@ function Anm.Install()
         ApplySelection(SLOT_LABEL[slot] .. ": " .. packName)
     end
 
+    -- Reset: only gives your original animations back (walk, idle...).
+    -- It never touches the animation cards, and the search / list stays as it is.
     local function ResetAll()
         sel.pack = nil
         for _, k in ipairs(SLOT_KEYS) do
             sel.slots[k], sel.names[k] = nil, nil
         end
-        ApplySelection("")
+        pcall(SaveSel)
+        local okP, r = pcall(function() return Anm.Push() end)
+        if not okP then r = "error" end
+        if RefreshAll then pcall(RefreshAll) end
+        if Anm.KeepCards then Anm.KeepCards() end
+        if r == "idle" or r == "same" then
+            ShowToast("Already using your default animations", 1.4, "ok")
+        else
+            Announce(r, "")
+        end
     end
 
     local function StatusText()
@@ -2452,7 +2481,7 @@ function Anm.Install()
             chips[key] = { btn = b, dot = dot }
         end
         for i, def in ipairs(CHIPS) do MakeChip(def[1], def[2], i) end
-        MakeChip("fav", "Favorites", 20)
+        MakeChip("fav", "Favorites", 0)
 
         local Hint = Label({
             Position = UDim2.new(0, 2, 0, chipH + 4), Size = UDim2.new(1, -4, 0, hintH),
@@ -2481,6 +2510,14 @@ function Anm.Install()
             TextWrapped = true, Text = "", Visible = false,
         }, Page)
 
+        local ShowAll = New("TextButton", {
+            Text = "Show all animations", Font = Enum.Font.GothamBold, TextSize = MOB and 12 or 13,
+            TextColor3 = C.TEXT, BackgroundColor3 = C.ACCENT, BorderSizePixel = 0, AutoButtonColor = false,
+            AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.5, MOB and 30 or 36),
+            Size = UDim2.fromOffset(MOB and 150 or 170, MOB and 28 or 32), Visible = false,
+        }, Page)
+        Corner(ShowAll, 10)
+
         local function IsActive(entry)
             local b
             if target == "pack" then b = BundleOf(sel.pack) else b = BundleOf(sel.names[target]) end
@@ -2504,6 +2541,7 @@ function Anm.Install()
         end
 
         local function UpdateMsg()
+            ShowAll.Visible = favMode and #shown == 0
             if #shown > 0 then
                 Msg.Visible = false
                 return
@@ -2676,6 +2714,25 @@ function Anm.Install()
             Grid.CanvasPosition = Vector2.new(0, 0)
         end
 
+        -- safety net: after Reset the cards must still be on screen
+        local function CheckCards()
+            if not running then return end
+            Grid.Visible = true
+            if #shown > 0 and #cards == 0 and not loading then
+                Fill(PAGE_N)
+            else
+                for _, c in ipairs(cards) do
+                    if c.btn and c.btn.Parent ~= Grid then c.btn.Parent = Grid end
+                    if c.btn then c.btn.Visible = true end
+                end
+            end
+            UpdateMsg()
+        end
+        function Anm.KeepCards()
+            task.defer(CheckCards)
+            task.delay(0.4, CheckCards)
+        end
+
         -- catalog loading --------------------------------------------------
         local FetchMore
         local browseShuffle, browsedFor = true, nil
@@ -2844,8 +2901,9 @@ function Anm.Install()
             end
         end
 
-        chips.fav.btn.MouseButton1Click:Connect(function()
-            favMode = not favMode
+        local function SetFavMode(on)
+            if favMode == on then return end
+            favMode = on
             if favMode then
                 shown = BuildFavList()
             else
@@ -2860,7 +2918,9 @@ function Anm.Install()
                     if pasted then LoadPasted(pasted) else StartBrowse(raw) end
                 end
             end
-        end)
+        end
+        chips.fav.btn.MouseButton1Click:Connect(function() SetFavMode(not favMode) end)
+        ShowAll.MouseButton1Click:Connect(function() SetFavMode(false) end)
 
         Grid:GetPropertyChangedSignal("CanvasPosition"):Connect(MaybeMore)
 
@@ -3187,6 +3247,14 @@ local function BuildSettings(Content)
         b.MouseButton1Click:Connect(onClick)
     end
 
+    Section(-4, "LINKS")
+    Action(Row(-3, "Discord", "discord.gg/QSvQJs7BdP", 130), "Copy", false, function()
+        CopyText(DISCORD_LINK, "Discord link")
+    end)
+    Action(Row(-2, "Main script", "Copy the loadstring to run Cryptic", 130), "Copy", false, function()
+        CopyText(MAIN_SCRIPT, "Script")
+    end)
+
     Section(1, "INTERFACE")
     Toggle(Row(2, "Close after playing", "Hide the window when an emote starts", 110), "closeOnPlay")
     Toggle(Row(3, "Popularity badges", "Show #rank in the Popular tab", 110), "showBadges", function()
@@ -3459,8 +3527,35 @@ local function BuildContent()
         Text = defaultStatus, TextSize = MOB and 11 or 12, TextColor3 = C.SUB,
         TextTruncate = Enum.TextTruncate.AtEnd,
         Position = UDim2.new(0, PADX + 22, 0, 1),
-        Size = MOB and UDim2.new(1, -(PADX * 2 + 22), 1, 0) or UDim2.new(0.55, -38, 1, 0),
+        Size = MOB and UDim2.new(1, -(PADX * 2 + 22 + 140), 1, 0) or UDim2.new(0.55, -38, 1, 0),
     }, Footer)
+
+    -- always-visible copy buttons: Discord link + main script
+    do
+        local Links = New("Frame", {
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, MOB and -34 or -200, 0.5, 1),
+            Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
+            ZIndex = 5,
+        }, Footer)
+        New("UIListLayout", {
+            FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+            VerticalAlignment = Enum.VerticalAlignment.Center, HorizontalAlignment = Enum.HorizontalAlignment.Right,
+            SortOrder = Enum.SortOrder.LayoutOrder,
+        }, Links)
+        local function LinkBtn(order, text, onClick)
+            local b = New("TextButton", {
+                LayoutOrder = order, Text = text, Font = Enum.Font.GothamBold, TextSize = MOB and 10 or 11,
+                TextColor3 = C.TEXT, BackgroundColor3 = C.PANEL, BorderSizePixel = 0, AutoButtonColor = false,
+                Size = UDim2.fromOffset(MOB and 62 or 74, MOB and 20 or 22), ZIndex = 6,
+            }, Links)
+            Corner(b, 7)
+            Stroke(b, C.ACCENT, 1, 0.45)
+            HoverTint(b, C.PANEL, C.CARD_HOVER)
+            b.MouseButton1Click:Connect(onClick)
+        end
+        LinkBtn(1, "Discord", function() CopyText(DISCORD_LINK, "Discord link") end)
+        LinkBtn(2, "Script",  function() CopyText(MAIN_SCRIPT, "Script") end)
+    end
 
     if not MOB then   -- the keyboard hint is useless on a phone
         local Hint = New("Frame", {
