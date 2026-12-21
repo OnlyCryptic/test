@@ -1,4 +1,4 @@
-if game.PlaceId ~= 142823291 then
+if game.PlaceId ~= 80469437126309 then
     game.Players.LocalPlayer:Kick("our script works only in mm2")
 end
 
